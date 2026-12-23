@@ -24,13 +24,13 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand};
-use iroh::EndpointId;
+use iroh::{EndpointId, RelayUrl};
 use iroh_ssh::forwarding::{ForwardKind, ForwardSpec};
 use iroh_ssh::{run_async, ssh_target};
 
 use crate::{config::Config, state::State};
 
-#[derive(Parser)]
+#[derive(Parser, Default)]
 #[command(
     name = "sshi",
     version,
@@ -39,9 +39,6 @@ use crate::{config::Config, state::State};
     arg_required_else_help = true
 )]
 struct Cli {
-    /// SSH identity file. May be repeated.
-    #[arg(short = 'i', value_name = "FILE")]
-    identities: Vec<PathBuf>,
     /// Local port or Unix socket forwarding, in OpenSSH syntax.
     #[arg(short = 'L', value_name = "FORWARD")]
     local: Vec<OsString>,
@@ -84,6 +81,17 @@ struct Cli {
     /// Increase OpenSSH verbosity. May be repeated.
     #[arg(short = 'v', action = ArgAction::Count)]
     verbose: u8,
+    #[command(flatten)]
+    target: LoginTarget,
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+
+#[derive(clap::Args, Default)]
+struct LoginTarget {
+    /// SSH identity file. May be repeated.
+    #[arg(short = 'i', value_name = "FILE")]
+    identities: Vec<PathBuf>,
     /// Saved connection name or user account and iroh Endpoint ID.
     #[arg(value_name = "USER@ENDPOINT_ID|PROFILE")]
     destination: Option<String>,
@@ -94,12 +102,57 @@ struct Cli {
         value_name = "COMMAND"
     )]
     remote_command: Vec<OsString>,
-    #[command(subcommand)]
-    action: Option<Action>,
+}
+
+#[derive(clap::Args)]
+struct Serve {
+    /// Authorize an incoming iroh Endpoint ID. May be repeated.
+    #[arg(long, value_delimiter = ',')]
+    allow_client: Vec<EndpointId>,
+    /// Local sshd address. Overrides ssh_target in the configuration file.
+    #[arg(long, value_parser = ssh_target)]
+    target: Option<SocketAddr>,
+}
+
+#[derive(Subcommand)]
+enum PublicAction {
+    /// Run the receiver on this public relay until stopped.
+    Serve(Serve),
+}
+
+fn public_region(value: &str) -> Result<RelayUrl, String> {
+    iroh_ssh::relays::preset(&format!("public-{value}"))
+        .map(|region| region.url.clone())
+        .ok_or_else(|| "choose eu, us-east, us-west or ap".to_owned())
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Connect to a public or private relay and save it as the account default on success.
+    #[command(
+        after_help = "Examples: sshi relay public | sshi relay public-us-east | sshi relay https://relay.example.org/ --check"
+    )]
+    Relay {
+        /// public (Europe), a name from config relays, or a private relay URL.
+        #[arg(value_name = "REGION_OR_URL")]
+        route: String,
+        /// Verify connectivity without changing the default.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Check a public relay, log in through it, or run a receiver. No saved settings change.
+    #[command(
+        after_help = "Examples: sshi public | sshi public serve | sshi public user@ID | sshi public --region us-east Workshop"
+    )]
+    Public {
+        /// Public relay region (eu, us-east, us-west, ap).
+        #[arg(long, default_value = "eu", value_parser = public_region, global = true)]
+        region: RelayUrl,
+        #[command(flatten)]
+        target: LoginTarget,
+        #[command(subcommand)]
+        action: Option<PublicAction>,
+    },
     /// Copy files over SSH and Iroh using SFTP.
     #[command(long_flag = "cp")]
     Cp(iroh_ssh::file_transfer::CopyArgs),
@@ -193,14 +246,7 @@ enum Action {
     /// Revoke a pending invitation or its granted access for an Endpoint ID.
     RevokeInvite { id: EndpointId },
     /// Accept SSH connections and share the iroh endpoint with local sshi clients.
-    Serve {
-        /// Authorize an incoming iroh Endpoint ID. May be repeated.
-        #[arg(long, value_delimiter = ',')]
-        allow_client: Vec<EndpointId>,
-        /// Local sshd address. Overrides ssh_target in the configuration file.
-        #[arg(long, value_parser = ssh_target)]
-        target: Option<SocketAddr>,
-    },
+    Serve(Serve),
     #[command(name = "__install-key", hide = true)]
     InstallKey,
     #[command(name = "__proxy", hide = true)]
@@ -257,6 +303,37 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.action {
+        Some(Action::Relay { route, check }) => config::select_relay(&route, check),
+        Some(Action::Public {
+            region,
+            target,
+            action,
+        }) => match action {
+            Some(PublicAction::Serve(serve)) => {
+                if !target.identities.is_empty() || target.destination.is_some() {
+                    bail!("public serve does not take an SSH login or an identity file");
+                }
+                serve.run(Some(&region))
+            }
+            None if target.destination.is_some() => {
+                let login = Cli {
+                    target,
+                    ..Default::default()
+                };
+                let mut ssh = login_command(&login)?;
+                ssh.env(profiles::PROFILE_RELAY, region.as_str())
+                    .env_remove(iroh_ssh::RELAY_TOKEN_ENV);
+                Err(ssh.exec()).context("run OpenSSH via public relay")
+            }
+            None => {
+                if !target.identities.is_empty() {
+                    bail!("specify USER@ENDPOINT_ID or a profile when using -i");
+                }
+                run_async(iroh_ssh::relays::check(&region, None))?;
+                println!("Connected to {region} (relay check only, disconnected)");
+                Ok(())
+            }
+        },
         Some(Action::Cp(args)) => run_async(files::copy(args)),
         Some(Action::FileBrowser { profile }) => run_async(files::browser(&profile)),
         Some(Action::Socket { command }) => control_socket::run(command),
@@ -325,10 +402,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Action::Serve {
-            allow_client,
-            target,
-        }) => run_async(proxy::serve(State::load()?, allow_client, target)),
+        Some(Action::Serve(serve)) => serve.run(None),
         Some(Action::Proxy {
             endpoint,
             invite_user,
@@ -355,12 +429,24 @@ fn main() -> Result<()> {
     }
 }
 
+impl Serve {
+    fn run(self, relay: Option<&RelayUrl>) -> Result<()> {
+        run_async(proxy::serve(
+            State::load()?,
+            self.allow_client,
+            self.target,
+            relay,
+        ))
+    }
+}
+
 fn login(cli: &Cli) -> Result<()> {
     Err(login_command(cli)?.exec()).context("run OpenSSH")
 }
 
 fn login_command(cli: &Cli) -> Result<Process> {
     let target = cli
+        .target
         .destination
         .as_deref()
         .context("specify USER@ENDPOINT_ID or a saved connection name")?;
@@ -427,7 +513,7 @@ fn login_command(cli: &Cli) -> Result<Process> {
         .arg("-o")
         .arg(format!("LocalCommand={exe} __record {record}"));
 
-    for identity in &cli.identities {
+    for identity in &cli.target.identities {
         ssh.arg("-i").arg(identity);
     }
     let forwards = [
@@ -464,7 +550,7 @@ fn login_command(cli: &Cli) -> Result<Process> {
         .arg(&destination.user)
         .arg("--")
         .arg(endpoint)
-        .args(&cli.remote_command);
+        .args(&cli.target.remote_command);
 
     Ok(ssh)
 }
@@ -479,7 +565,7 @@ fn quoted_sshi_executable() -> Result<String> {
 
 impl Cli {
     fn interactive_shell(&self) -> bool {
-        self.remote_command.is_empty()
+        self.target.remote_command.is_empty()
             && !self.no_tty
             && !self.no_command
             && !self.background

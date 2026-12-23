@@ -1,6 +1,8 @@
 //! Shared file transfers and file browser operations.
 mod editor;
 mod operations;
+#[cfg(test)]
+mod tests;
 
 use std::{
     env,

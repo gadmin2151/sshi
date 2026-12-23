@@ -130,6 +130,12 @@ impl<'a> Location<'a> {
         Ok(self.details().await?.map(|(kind, _)| kind))
     }
 
+    async fn copy_details(&self) -> Result<(Kind, Option<u64>)> {
+        self.details()
+            .await?
+            .with_context(|| format!("{self} no longer exists"))
+    }
+
     pub(super) async fn expect_file(&self) -> Result<()> {
         ensure!(
             self.kind().await? == Some(Kind::File),
@@ -402,10 +408,7 @@ impl<P: FnMut(Progress)> Copier<P> {
             "select a different destination outside {source}"
         );
         target.ensure_absent().await?;
-        let (kind, _) = source
-            .details()
-            .await?
-            .with_context(|| format!("{source} no longer exists"))?;
+        let (kind, size) = source.copy_details().await?;
         if moving {
             match (source, target) {
                 (Location::Local(_), Location::Local(_)) => match source.rename_to(target).await {
@@ -449,7 +452,19 @@ impl<P: FnMut(Progress)> Copier<P> {
             }
             result?;
         } else {
-            self.file(source, target, moving.then_some(&mut entries))
+            // A failed same-side rename may have taken time. Only reuse metadata
+            // when the file can be opened directly after the original lookup.
+            let details = if moving
+                && matches!(
+                    (source, target),
+                    (Location::Local(_), Location::Local(_))
+                        | (Location::Remote(..), Location::Remote(..))
+                ) {
+                source.copy_details().await?
+            } else {
+                (kind, size)
+            };
+            self.file(source, target, details, moving.then_some(&mut entries))
                 .await?;
         }
         if moving {
@@ -498,11 +513,13 @@ impl<P: FnMut(Progress)> Copier<P> {
         );
         for name in source.entries().await? {
             let (from, to) = (source.child(&name)?, target.child(&name)?);
-            if from.kind().await? == Some(Kind::Directory) {
+            let details = from.copy_details().await?;
+            if details.0 == Kind::Directory {
                 to.create_dir().await?;
                 Box::pin(self.folder(&from, &to, depth + 1, entries.as_deref_mut())).await?;
             } else {
-                self.file(&from, &to, entries.as_deref_mut()).await?;
+                self.file(&from, &to, details, entries.as_deref_mut())
+                    .await?;
             }
         }
         if let Some(entries) = entries {
@@ -518,12 +535,9 @@ impl<P: FnMut(Progress)> Copier<P> {
         &mut self,
         source: &Location<'a>,
         target: &Location<'_>,
+        (kind, size): (Kind, Option<u64>),
         entries: Option<&mut Vec<MoveEntry<'a>>>,
     ) -> Result<()> {
-        let (kind, size) = source
-            .details()
-            .await?
-            .with_context(|| format!("{source} no longer exists"))?;
         ensure!(
             kind == Kind::File,
             "only regular files and folders can be copied: {source}"

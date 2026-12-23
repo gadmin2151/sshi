@@ -4,6 +4,7 @@ mod identity;
 pub mod invite;
 pub mod local;
 pub mod profiles;
+pub mod relays;
 mod ssh_keys;
 pub mod tunnel;
 pub mod update;
@@ -58,7 +59,7 @@ pub async fn bind_relay(
 ) -> Result<Endpoint> {
     // Peer addresses are supplied explicitly, so QUIC address discovery is unnecessary.
     let mut relay_config = RelayConfig::new(relay.clone(), None);
-    if let Some(token) = token {
+    if let Some(token) = token.filter(|_| !relays::is_public(relay)) {
         ensure!(!token.trim().is_empty(), "the relay token is empty");
         ensure!(
             relay.scheme() == "https",
@@ -94,6 +95,9 @@ pub fn ssh_target(value: &str) -> Result<SocketAddr> {
 }
 
 pub fn relay_url(value: &str) -> Result<RelayUrl> {
+    if let Some(preset) = relays::preset(value) {
+        return Ok(preset.url.clone());
+    }
     let url: RelayUrl = value.parse()?;
     ensure!(
         matches!(url.scheme(), "http" | "https") && url.has_host(),
@@ -103,7 +107,7 @@ pub fn relay_url(value: &str) -> Result<RelayUrl> {
         url.username().is_empty() && url.password().is_none(),
         "put relay credentials in {RELAY_TOKEN_ENV} or a separate token file"
     );
-    Ok(url)
+    Ok(relays::canonical(url))
 }
 
 /// Issue the grant only under the account that owns the selected receiver identity.

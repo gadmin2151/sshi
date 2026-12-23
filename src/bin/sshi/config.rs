@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, RelayUrl};
 use iroh_ssh::{
-    DEFAULT_SSH_TARGET, RELAY_TOKEN_ENV, RELAY_URL_ENV, env_value, relay_url, ssh_target,
+    DEFAULT_SSH_TARGET, RELAY_TOKEN_ENV, RELAY_URL_ENV, env_value, relay_url, relays, ssh_target,
 };
 use serde::Deserialize;
 use tempfile::NamedTempFile;
@@ -140,8 +140,14 @@ impl Config {
                 relay_url(&selected).context("invalid relay_url")?
             }
         };
-        let layout = self.token_source(&url, base.as_deref())?;
+        let token = self.token_for(&url, base.as_deref())?;
+        Ok((url, token))
+    }
+
+    fn token_for(&self, url: &RelayUrl, base: Option<&str>) -> Result<Option<String>> {
+        let layout = self.token_source(url, base)?;
         let token = match layout {
+            TokenSource::Public => None,
             TokenSource::Environment => env_value(RELAY_TOKEN_ENV)?,
             TokenSource::File(path, required) => match read_optional(&path)? {
                 None if required => bail!("relay token file {} does not exist", path.display()),
@@ -155,7 +161,7 @@ impl Config {
                 "an authenticated relay requires HTTPS"
             );
         }
-        Ok((url, token))
+        Ok(token)
     }
 
     pub fn ssh_target(&self) -> Result<SocketAddr> {
@@ -164,6 +170,9 @@ impl Config {
     }
 
     fn token_source(&self, url: &RelayUrl, base: Option<&str>) -> Result<TokenSource> {
+        if relays::is_public(url) {
+            return Ok(TokenSource::Public);
+        }
         // A portable profile may specify another relay. Never forward credentials belonging
         // to the caller's configured route when opening an imported profile.
         let scoped = token_path(url)?;
@@ -199,6 +208,7 @@ impl Config {
 }
 
 enum TokenSource {
+    Public,
     Environment,
     File(PathBuf, bool),
 }
@@ -230,12 +240,17 @@ fn validate_token(token: &str) -> Result<()> {
 
 #[derive(clap::Subcommand)]
 pub enum Settings {
+    /// List built-in public relay regions offline. Both sides use the same region.
+    Relays {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show effective settings. Secret token values are never printed.
     Show {
         #[arg(long)]
         json: bool,
     },
-    /// Set the relay for this account.
+    /// Set a private URL or a public preset (public = public-eu). See config relays.
     SetRelay { url: String },
     /// Remove the user relay override and use the system or environment setting.
     ResetRelay,
@@ -260,10 +275,65 @@ fn write_preference(path: &Path, value: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn settings(command: Settings) -> Result<()> {
+fn preference_url(value: &str, save: bool) -> Result<RelayUrl> {
+    let relay = relay_url(value).context("invalid relay URL")?;
+    ensure!(
+        relay.query().is_none() && relay.fragment().is_none(),
+        "relay URL may not contain a query or fragment"
+    );
+    if save && let Some(active) = env_value(RELAY_URL_ENV)? {
+        ensure!(
+            relay_url(&active)? == relay,
+            "unset IROH_RELAY_URL before changing the active default relay"
+        );
+    }
+    Ok(relay)
+}
+
+pub fn select_relay(value: &str, check_only: bool) -> Result<()> {
+    let url = preference_url(value, !check_only)?;
     let config = Config::load()?;
+    let token = if relays::is_public(&url) {
+        None
+    } else {
+        let current = config.default_relay()?;
+        let system = config.relay_url.as_deref().map(relay_url).transpose()?;
+        let changed = current.as_deref().map(relay_url).transpose()?.as_ref() != Some(&url);
+        // A token without a URL must never follow a change to a different host.
+        if !check_only && changed && env::var_os(RELAY_TOKEN_ENV).is_some() {
+            bail!("unset IROH_RELAY_ACCESS_TOKEN before switching to another private relay");
+        }
+        // Returning to the system route can reuse its own configured token file.
+        let base = if !check_only && system.as_ref() == Some(&url) {
+            Some(url.as_str())
+        } else {
+            current.as_deref()
+        };
+        config.token_for(&url, base)?
+    };
+    iroh_ssh::run_async(relays::check(&url, token))?;
+    if check_only {
+        println!("Connected to {url} (relay check only, disconnected)");
+    } else {
+        write_preference(&user_dir()?.join("relay.url"), url.as_str())?;
+        println!("Connected to {url}. Saved as the default for new sessions.");
+    }
+    Ok(())
+}
+
+pub fn settings(command: Settings) -> Result<()> {
     match command {
+        Settings::Relays { json } => {
+            if json {
+                println!("{}", serde_json::to_string(relays::public_relays())?);
+            } else {
+                for relay in relays::public_relays() {
+                    println!("{}\t{}", relay.id, relay.url);
+                }
+            }
+        }
         Settings::Show { json } => {
+            let config = Config::load()?;
             let base = config.default_relay()?;
             let selected = env_value(crate::profiles::PROFILE_RELAY)?.or_else(|| base.clone());
             let overrides = user_dir()?.join("relay.url");
@@ -278,8 +348,11 @@ pub fn settings(command: Settings) -> Result<()> {
             } else {
                 "unset"
             };
-            let (token, token_source) = match selected.as_deref().map(relay_url).transpose()? {
-                Some(url) => match config.token_source(&url, base.as_deref())? {
+            let url = selected.as_deref().map(relay_url).transpose()?;
+            let public = url.as_ref().filter(|u| relays::is_public(u));
+            let (token, token_source) = match &url {
+                Some(url) => match config.token_source(url, base.as_deref())? {
+                    TokenSource::Public => (None, "unset"),
                     TokenSource::Environment => (None, "environment"),
                     TokenSource::File(path, _) => {
                         let source = if path.try_exists()? { "file" } else { "unset" };
@@ -290,7 +363,8 @@ pub fn settings(command: Settings) -> Result<()> {
             };
             let data = serde_json::json!({
                 "config_path": Config::path(env::var_os("SSHI_CONFIG").as_deref()),
-                "relay_url": selected.unwrap_or_default(),
+                "relay_url": public.map(|u| u.as_str()).or(selected.as_deref()).unwrap_or_default(),
+                "relay_public": public.is_some(),
                 "relay_source": relay_source,
                 "relay_override_file": overrides,
                 "relay_token_source": token_source,
@@ -305,20 +379,12 @@ pub fn settings(command: Settings) -> Result<()> {
             }
         }
         Settings::SetRelay { url } => {
-            let relay = relay_url(&url).context("invalid relay URL")?;
-            ensure!(
-                relay.query().is_none() && relay.fragment().is_none(),
-                "relay URL may not contain a query or fragment"
-            );
-            if let Some(active) = env_value(RELAY_URL_ENV)? {
-                ensure!(
-                    relay_url(&active)? == relay,
-                    "unset IROH_RELAY_URL before changing the active default relay"
-                );
-            }
+            Config::load()?;
+            let relay = preference_url(&url, true)?;
             write_preference(&user_dir()?.join("relay.url"), relay.as_str())?;
         }
         Settings::ResetRelay => {
+            Config::load()?;
             let path = user_dir()?.join("relay.url");
             match fs::remove_file(&path) {
                 Ok(()) => File::open(user_dir()?)?.sync_all()?,
@@ -327,11 +393,17 @@ pub fn settings(command: Settings) -> Result<()> {
             }
         }
         Settings::SetToken { relay } => {
+            let config = Config::load()?;
             let base = config.default_relay()?;
             let selected = relay
+                .or(env_value(crate::profiles::PROFILE_RELAY)?)
                 .or_else(|| base.clone())
                 .context("set a relay URL first")?;
             let url = relay_url(&selected)?;
+            ensure!(
+                !relays::is_public(&url),
+                "public Iroh relays do not use a token"
+            );
             ensure!(
                 url.scheme() == "https",
                 "an authenticated relay requires HTTPS"

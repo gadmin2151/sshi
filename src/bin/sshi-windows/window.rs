@@ -14,7 +14,11 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::EndpointId;
-use iroh_ssh::{relay_url, update::UpdateInfo};
+use iroh_ssh::{
+    relay_url,
+    relays::{is_public, public_relays},
+    update::UpdateInfo,
+};
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
@@ -48,7 +52,7 @@ use windows_sys::Win32::{
             NMLVCUSTOMDRAW, NMLVDISPINFOW,
         },
         Input::KeyboardAndMouse::{
-            GetDoubleClickTime, GetKeyState, SetFocus, VK_CONTROL, VK_F2, VK_RETURN,
+            EnableWindow, GetDoubleClickTime, GetKeyState, SetFocus, VK_CONTROL, VK_F2, VK_RETURN,
         },
         Shell::ShellExecuteW,
         WindowsAndMessaging::*,
@@ -123,6 +127,7 @@ const PROFILE_BROWSE: i32 = 4207;
 const PROFILE_OPEN: i32 = 4208;
 const PROFILE_FILES: i32 = 4209;
 const PROFILE_ERROR: i32 = 4210;
+const PROFILE_PUBLIC_RELAY: i32 = 4211;
 
 #[derive(Default)]
 struct Controls {
@@ -1351,7 +1356,10 @@ impl View {
 
     fn edit_connection(&mut self, hwnd: HWND, index: Option<usize>) -> Result<()> {
         let initial = index.and_then(|index| self.profiles.get(index)).cloned();
-        let token = if let Some(profile) = &initial {
+        let relay = default_relay()?;
+        let token = if let Some(profile) = &initial
+            && !public_address(&profile.relay, &relay)
+        {
             String::from_utf8(crypt(&profile.relay_token, false)?)
                 .context(tr("Прочитать токен relay", "Read the relay token"))?
         } else {
@@ -1363,7 +1371,7 @@ impl View {
             index,
             initial,
             token,
-            relay: default_relay()?,
+            relay,
             saved: None,
         };
         let result = unsafe {
@@ -1494,6 +1502,52 @@ struct ProfilePrompt<'a> {
     saved: Option<usize>,
 }
 
+pub(super) fn public_relay_button() -> &'static str {
+    tr("Публичный relay ▾", "Public relay ▾")
+}
+
+pub(super) fn choose_public_relay(owner: HWND, button: HWND) -> Result<Option<&'static str>> {
+    let relays = public_relays();
+    let entries: Vec<_> = relays
+        .iter()
+        .enumerate()
+        .map(|(index, relay)| {
+            let region = match relay.id {
+                "public-eu" => tr("Европа", "Europe"),
+                "public-us-east" => tr("США — восток", "US East"),
+                "public-us-west" => tr("США — запад", "US West"),
+                "public-ap" => tr("Азиатско-Тихоокеанский регион", "Asia Pacific"),
+                _ => relay.id,
+            };
+            ((index + 1) as u16, region)
+        })
+        .collect();
+    let selected = popup(owner, MenuAnchor::Button(button), &entries)?;
+    Ok(selected
+        .and_then(|id| relays.get(usize::from(id) - 1))
+        .map(|relay| relay.url.as_str()))
+}
+
+fn public_address(value: &str, default: &str) -> bool {
+    let value = value.trim();
+    relay_url(if value.is_empty() { default } else { value }).is_ok_and(|url| is_public(&url))
+}
+
+pub(super) fn update_relay_token(label: HWND, input: HWND, address: &str, default: &str) {
+    let public = public_address(address, default);
+    let caption = if public {
+        set_text(input, "");
+        tr(
+            "Публичный relay · токен не нужен",
+            "Public relay · no token needed",
+        )
+    } else {
+        tr("Токен relay (если требуется)", "Relay token (if required)")
+    };
+    set_text(label, caption);
+    unsafe { EnableWindow(input, (!public) as i32) };
+}
+
 unsafe extern "system" fn profile_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let field = |id| unsafe { GetDlgItem(hwnd, id) };
     if msg == WM_INITDIALOG {
@@ -1516,10 +1570,7 @@ unsafe extern "system" fn profile_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             (4222, tr("Пользователь SSH", "SSH username")),
             (4223, tr("Endpoint ID получателя", "Receiver endpoint ID")),
             (4224, tr("URL relay", "Relay URL")),
-            (
-                4225,
-                tr("Токен relay (если требуется)", "Relay token (if required)"),
-            ),
+            (PROFILE_PUBLIC_RELAY, public_relay_button()),
             (
                 4226,
                 tr("Файл SSH-ключа (необязательно)", "SSH key file (optional)"),
@@ -1538,6 +1589,12 @@ unsafe extern "system" fn profile_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         ] {
             set_text(field(id), value);
         }
+        update_relay_token(
+            field(4225),
+            field(PROFILE_TOKEN),
+            &text(field(PROFILE_RELAY)),
+            &prompt.relay,
+        );
         let relay = wide(&prompt.relay);
         unsafe {
             SendMessageW(
@@ -1564,7 +1621,22 @@ unsafe extern "system" fn profile_dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         PROFILE_RELAY if (wp >> 16) as u16 == EN_CHANGE as u16 => {
             // A token is specific to the relay entered with it.
             set_text(field(PROFILE_TOKEN), "");
+            let pointer =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ProfilePrompt<'_>;
+            if let Some(prompt) = unsafe { pointer.as_ref() } {
+                update_relay_token(
+                    field(4225),
+                    field(PROFILE_TOKEN),
+                    &text(field(PROFILE_RELAY)),
+                    &prompt.relay,
+                );
+            }
         }
+        PROFILE_PUBLIC_RELAY => match choose_public_relay(hwnd, field(PROFILE_PUBLIC_RELAY)) {
+            Ok(Some(url)) => set_text(field(PROFILE_RELAY), url),
+            Ok(None) => {}
+            Err(error) => set_text(field(PROFILE_ERROR), &format!("{error:#}")),
+        },
         PROFILE_BROWSE => match choose_file(hwnd, FileAction::Key) {
             Ok(Some(path)) => set_text(field(PROFILE_KEY), &path.to_string_lossy()),
             Ok(None) => {}
@@ -1618,7 +1690,11 @@ fn read_profile(hwnd: HWND, default: &str) -> Result<Profile> {
     let inherit = relay_input.trim().is_empty();
     let relay = relay_url(if inherit { default } else { relay_input.trim() })
         .context(tr("Проверьте URL relay", "Check the relay URL"))?;
-    let token = value(PROFILE_TOKEN);
+    let token = if is_public(&relay) {
+        String::new()
+    } else {
+        value(PROFILE_TOKEN)
+    };
     ensure!(
         token.trim().is_empty() || relay.scheme() == "https",
         tr(

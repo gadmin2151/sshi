@@ -27,7 +27,7 @@ use tokio::{
 use crate::invite::{self, Code};
 
 const ALPN: &[u8] = b"iroh-ssh/1";
-const SHARED_ALPN: &[u8] = b"iroh-ssh/2";
+pub(crate) const SHARED_ALPN: &[u8] = b"iroh-ssh/2";
 const OPEN_SSH: u8 = 1;
 const SSH_READY: u8 = 2;
 const SSH_DENIED: u8 = 3;

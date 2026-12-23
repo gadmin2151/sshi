@@ -49,7 +49,7 @@ struct TestProfileClicks {
         precondition(AppLanguage.current(in: defaults) == .russian)
         defaults.set("en", forKey: AppLanguage.preferenceKey)
         let restored = AppLanguage.current(in: UserDefaults(suiteName: suite)!)
-        precondition(restored == .english && restored.whatsNew == "What’s new in 0.5.2")
+        precondition(restored == .english && restored.whatsNew == "What’s new in 0.5.3")
         precondition(ForwardKind.remote.title(restored) == "Access from there")
         precondition(AppLanguage.russian.commandError("Error: duplicate connection name 'old'").contains("уже существует"))
         precondition(restored.commandError("Error: invalid SSH username").contains("Check the SSH username"))
@@ -66,6 +66,57 @@ struct TestProfileClicks {
         let saved = try JSONEncoder().encode(profile)
         let restored = try JSONDecoder().decode(Profile.self, from: saved)
         precondition(restored.notes == profile.notes && restored.socketKey == socketKey)
+    }
+
+    @MainActor
+    static func testPublicRelays() async throws {
+        let regions = PublicRelay.regions
+        precondition(regions.map(\.id) == ["public-eu", "public-us-east", "public-us-west", "public-ap"])
+        precondition(PublicRelay.address("public") == regions[0].url && PublicRelay.isPublic("public"))
+        for option in regions {
+            precondition(option.title(.russian) != option.title(.english))
+            precondition(PublicRelay.address(option.id) == option.url && PublicRelay.isPublic(option.id))
+            let host = URLComponents(string: option.url)!.host!.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            precondition(PublicRelay.isPublic("https://\(host.uppercased()):8443/other"))
+            precondition(!PublicRelay.isPublic("https://\(host).example.org/"))
+        }
+        let peer = String(repeating: "ab", count: 32)
+        let code = String(repeating: "42", count: 32)
+        let info = try JSONSerialization.data(withJSONObject: ["user": "test", "endpoint": peer, "relay": regions[2].url])
+        var calls: [[String]] = []
+        let run: InvitationEntry.Runner = { args, _ in
+            calls.append(args)
+            switch Array(args.prefix(2)) {
+            case ["invitation", "inspect"]: return info
+            case ["profile", "list"]: return Data("[]".utf8)
+            case ["config", "set-token"]: preconditionFailure("a public route must never receive a token")
+            default: return Data()
+            }
+        }
+        let entry = InvitationEntry(run: run)
+        entry.name = "Example"
+        entry.user = "test"
+        entry.changeEndpoint(peer)
+        entry.relay = regions[1].id
+        _ = try await entry.finish(invited: false, language: .english)
+        precondition(Array(calls.last!.suffix(2)) == ["--relay", regions[1].url])
+
+        entry.changeInput(code)
+        entry.relay = ""
+        entry.defaultRelay = regions[0].url
+        entry.token = "unused"
+        _ = try await entry.finish(invited: true, language: .english)
+        precondition(entry.token.isEmpty && !calls.last!.contains("--relay"))
+
+        let fixed = InvitationEntry(run: run)
+        fixed.changeInput("sshi://invite/example")
+        try await fixed.inspect(.english)
+        fixed.relay = "https://private.example.org/"
+        fixed.token = "unused"
+        _ = try await fixed.finish(invited: true, language: .english)
+        precondition(calls.dropLast().last == ["invitation", "redeem"])
+        precondition(Array(calls.last!.suffix(2)) == ["--relay", regions[2].url])
+        print("Public relay menu, aliases, inherited settings and fixed invitation route passed")
     }
 
     @MainActor
@@ -259,6 +310,7 @@ struct TestProfileClicks {
     static func main() async throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         try await testSocketAndUpdates()
+        try await testPublicRelays()
         try await testInvitations()
         try runWindowTests()
     }

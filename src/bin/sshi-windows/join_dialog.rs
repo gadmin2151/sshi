@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use iroh_ssh::{
     invite::{Code, InvitationRoute, MAX_INVITATION_BYTES, SharedInvitation},
+    relays::is_public,
     run_async,
 };
 use windows_sys::Win32::{
@@ -19,7 +20,7 @@ use windows_sys::Win32::{
             BST_CHECKED, CheckDlgButton, EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETREADONLY, EM_SETSEL,
             IsDlgButtonChecked,
         },
-        Input::KeyboardAndMouse::EnableWindow,
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
         WindowsAndMessaging::*,
     },
 };
@@ -29,7 +30,7 @@ use crate::{
     lang::{tr, tr_format},
     store::{Profile, Store, crypt, last_error, wide},
     terminal::{default_relay, relay_route},
-    window::{set_text, text},
+    window::{choose_public_relay, public_relay_button, set_text, text, update_relay_token},
 };
 
 const DIALOG: usize = 5;
@@ -44,6 +45,7 @@ const COPY: i32 = 2208;
 const OPEN: i32 = 2209;
 const STATUS: i32 = 2210;
 const MANUAL: i32 = 2218;
+const PUBLIC_RELAY: i32 = 2219;
 const PROGRESS_TIMER: usize = 1;
 
 pub enum Outcome {
@@ -118,13 +120,7 @@ impl State<'_> {
             (2213, tr("Пользователь SSH", "SSH username")),
             (2214, tr("URL relay", "Relay URL")),
             (2215, tr("Название подключения", "Connection name")),
-            (
-                2216,
-                tr(
-                    "Токен этого relay (если требуется)",
-                    "Token for this relay (if required)",
-                ),
-            ),
+            (PUBLIC_RELAY, public_relay_button()),
             (
                 2217,
                 tr(
@@ -208,15 +204,11 @@ impl State<'_> {
         if invitation_changed && let Some(parsed) = &shared {
             set_text(field(dialog, ENDPOINT), &parsed.route.endpoint.to_string());
             set_text(field(dialog, USER), &parsed.route.user);
-            let relay = parsed
-                .route
-                .relay
-                .as_ref()
-                .map(|r| r.as_str())
-                .unwrap_or(&self.default_relay);
-            if text(field(dialog, RELAY)) != relay {
+            if let Some(relay) = &parsed.route.relay
+                && text(field(dialog, RELAY)) != relay.as_str()
+            {
                 set_text(field(dialog, TOKEN), "");
-                set_text(field(dialog, RELAY), relay);
+                set_text(field(dialog, RELAY), relay.as_str());
             }
         }
         for id in [ENDPOINT, USER, RELAY] {
@@ -225,8 +217,17 @@ impl State<'_> {
                 .is_some_and(|s| id != RELAY || s.route.relay.is_some());
             unsafe {
                 SendMessageW(field(dialog, id), EM_SETREADONLY, fixed as WPARAM, 0);
+                if id == RELAY {
+                    EnableWindow(field(dialog, PUBLIC_RELAY), (!fixed) as i32);
+                }
             }
         }
+        update_relay_token(
+            field(dialog, 2216),
+            field(dialog, TOKEN),
+            &text(field(dialog, RELAY)),
+            &self.default_relay,
+        );
         let valid_code = shared.is_some() || invitation.parse::<Code>().is_ok();
         let endpoint = text(field(dialog, ENDPOINT))
             .trim()
@@ -284,13 +285,18 @@ impl State<'_> {
         let relay = match route.relay.take() {
             Some(included) => included,
             None => InvitationRoute::relay_url(text(field(dialog, RELAY)).trim())?,
-        }
-        .to_string();
+        };
+        let public = is_public(&relay);
         let endpoint = route.endpoint;
         let matching = |p: &Profile| {
+            let address = if p.relay.is_empty() {
+                &self.default_relay
+            } else {
+                &p.relay
+            };
             p.endpoint == endpoint
                 && p.user == route.user
-                && (p.relay == relay || (p.relay.is_empty() && self.default_relay == relay))
+                && iroh_ssh::relay_url(address).is_ok_and(|url| url == relay)
         };
         let mut name = text(field(dialog, NAME)).trim().to_owned();
         if name.is_empty() {
@@ -312,6 +318,7 @@ impl State<'_> {
                 "Another connection uses this name. Enter another name."
             )
         );
+        let relay = relay.to_string();
         let mut profile = existing.unwrap_or_else(|| Profile {
             name,
             endpoint,
@@ -321,7 +328,11 @@ impl State<'_> {
             ssh_key: String::new(),
             relay_token: Vec::new(),
         });
-        let token_field = text(field(dialog, TOKEN));
+        let token_field = if public {
+            String::new()
+        } else {
+            text(field(dialog, TOKEN))
+        };
         let token = token_field.trim();
         ensure!(
             token.is_empty() || relay.starts_with("https://"),
@@ -334,7 +345,9 @@ impl State<'_> {
             !token.chars().any(|c| c.is_whitespace() || c.is_control()),
             tr("Проверьте токен relay.", "Check the relay token.")
         );
-        if !token.is_empty() {
+        if public {
+            profile.relay_token.clear();
+        } else if !token.is_empty() {
             profile.relay_token = crypt(token.as_bytes(), true)?;
         }
         profile.relay = relay;
@@ -387,7 +400,16 @@ impl State<'_> {
 
     fn enable_form(&self, dialog: HWND, enabled: bool) {
         for id in [
-            INVITATION, ENDPOINT, USER, RELAY, NAME, TOKEN, MANUAL, IDOK, IDCANCEL,
+            INVITATION,
+            ENDPOINT,
+            USER,
+            RELAY,
+            PUBLIC_RELAY,
+            NAME,
+            TOKEN,
+            MANUAL,
+            IDOK,
+            IDCANCEL,
         ] {
             unsafe {
                 EnableWindow(field(dialog, id), enabled as i32);
@@ -507,6 +529,19 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, w: WPARAM, l: LPAR
                         ),
                     );
                     return 1;
+                }
+                PUBLIC_RELAY
+                    if matches!(state.progress, Progress::Editing)
+                        && unsafe { IsWindowEnabled(field(dialog, PUBLIC_RELAY)) } != 0 =>
+                {
+                    choose_public_relay(dialog, field(dialog, PUBLIC_RELAY)).map(|selected| {
+                        if let Some(url) = selected {
+                            set_text(field(dialog, TOKEN), "");
+                            set_text(field(dialog, RELAY), url);
+                            // Nested EN_CHANGE notifications are ignored while State is borrowed.
+                            state.update_preview(dialog, false);
+                        }
+                    })
                 }
                 INVITATION | ENDPOINT | USER | RELAY
                     if (w >> 16) as u16 == EN_CHANGE as u16

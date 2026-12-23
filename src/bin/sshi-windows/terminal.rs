@@ -9,11 +9,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use iroh::EndpointId;
+use iroh::{EndpointId, RelayUrl};
 use iroh_ssh::{
     RELAY_TOKEN_ENV, RELAY_URL_ENV, allow_client_command, env_value, install_ssh_key_command,
     invite::{Code, SharedInvitation},
-    issue_invitation_command, relay_url, tunnel,
+    issue_invitation_command, relay_url,
+    relays::is_public,
+    tunnel,
 };
 use russh::{
     ChannelMsg, Disconnect, MethodKind,
@@ -386,22 +388,39 @@ async fn request_invitation(
     ))
 }
 
+fn default_relay_url() -> Result<RelayUrl> {
+    relay_url(
+        env_value(RELAY_URL_ENV)?
+            .as_deref()
+            .unwrap_or(DEFAULT_RELAY),
+    )
+    .context(tr("Проверьте IROH_RELAY_URL", "Check IROH_RELAY_URL"))
+}
+
 pub fn default_relay() -> Result<String> {
-    Ok(env_value(RELAY_URL_ENV)?.unwrap_or_else(|| DEFAULT_RELAY.to_owned()))
+    Ok(default_relay_url()?.to_string())
 }
 
 pub(crate) fn relay_route(profile: &Profile) -> Result<Route> {
-    let default = relay_url(&default_relay()?)
-        .context(tr("Проверьте IROH_RELAY_URL", "Check IROH_RELAY_URL"))?;
+    resolve_route(profile, default_relay_url()?, || env_value(RELAY_TOKEN_ENV))
+}
+
+fn resolve_route(
+    profile: &Profile,
+    default: RelayUrl,
+    environment_token: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Route> {
     let relay = if profile.relay.is_empty() {
         default.clone()
     } else {
         relay_url(&profile.relay).context(tr("Адрес iroh relay", "Iroh relay address"))?
     };
-    let token = if !profile.relay_token.is_empty() {
+    let token = if is_public(&relay) {
+        None
+    } else if !profile.relay_token.is_empty() {
         Some(String::from_utf8(crypt(&profile.relay_token, false)?)?)
     } else if relay == default {
-        env_value(RELAY_TOKEN_ENV)?
+        environment_token()?
     } else {
         None
     };
@@ -1021,5 +1040,54 @@ impl TerminalOutput {
         }
         self.pending.drain(..offset);
         out.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh_ssh::relays::public_relays;
+
+    fn profile(relay: &str) -> Profile {
+        Profile {
+            name: "Lab".into(),
+            user: "operator".into(),
+            endpoint: iroh::SecretKey::generate().public(),
+            relay: relay.into(),
+            notes: String::new(),
+            ssh_key: String::new(),
+            relay_token: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn public_routes_skip_stored_and_environment_credentials() -> Result<()> {
+        let private = relay_url("https://private.example/")?;
+        for preset in public_relays() {
+            let mut saved = profile(preset.id);
+            saved.relay_token = vec![1, 2, 3]; // Invalid DPAPI data must not be decrypted.
+            let route = resolve_route(&saved, private.clone(), || panic!("unexpected token read"))?;
+            assert_eq!(route.relay, preset.url.as_str());
+            assert!(route.token.is_none());
+
+            let inherited = resolve_route(&profile(""), preset.url.clone(), || {
+                panic!("unexpected token read")
+            })?;
+            assert_eq!(inherited.relay, preset.url.as_str());
+            assert!(inherited.token.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_relay_credentials_stay_scoped_to_the_default_route() -> Result<()> {
+        let private = relay_url("https://private.example/")?;
+        let own = resolve_route(&profile(""), private.clone(), || Ok(Some("fixture".into())))?;
+        assert_eq!(own.token.as_deref(), Some("fixture"));
+        let other = resolve_route(&profile("https://other.example/"), private, || {
+            panic!("unexpected token read")
+        })?;
+        assert!(other.token.is_none());
+        Ok(())
     }
 }

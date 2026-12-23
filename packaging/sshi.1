@@ -1,4 +1,4 @@
-.TH SSHI 1 "2026-11-24" "SSHI 0.5.2" "User Commands"
+.TH SSHI 1 "2026-12-23" "SSHI 0.5.3" "User Commands"
 .SH NAME
 sshi, sshi-copy-id, sshi-copy-iid \- use OpenSSH over an iroh relay
 .SH SYNOPSIS
@@ -63,8 +63,27 @@ prompt to cancel. For scripts, use the invitation redeem command explicitly.
 An OpenSSH ConnectTimeout also limits the time available to enter a code
 during login. Use the separate invitation redeem command when awaiting a code.
 Multiple SSH sessions to the same receiver use a common iroh tunnel with
-receivers that support it. The tunnel closes after the last session ends.
+receivers that support it. The client broker can reuse the last shared
+tunnel during its one-second idle window. The receiver checks permission
+for every new stream. Each SSH login still authenticates separately.
 .SH COMMANDS
+.TP
+.B relay [\-\-check] REGION_OR_URL
+Test a relay with a temporary endpoint ID. On success save the address as
+this user's default for new sessions. If the connection fails, keep the old
+setting. Use \-\-check for a temporary test only. Use public for Europe,
+another name from config relays, or your own HTTPS URL. For a private relay,
+run config set-token \-\-relay URL first if authentication is required.
+.TP
+.B public [\-\-region eu|us\-east|us\-west|ap] [\-i FILE] [USER@ID|PROFILE [COMMAND ...]]
+With no destination, test the public relay and disconnect. With a destination,
+open one SSH session through this region even if the profile has a different
+relay. Europe is the default. The saved profile and relay preferences stay unchanged.
+.TP
+.B public [\-\-region eu|us\-east|us\-west|ap] serve [\-\-allow\-client ID] [\-\-target ADDRESS:PORT]
+Run a foreground receiver on the public relay. To share its address, use
+invite \-\-share with an explicit matching \-\-relay such as public\-eu.
+The normal client allowlist, invitation and SSH authentication checks still apply.
 .TP
 .B id
 Print the local user's public iroh Endpoint ID. Create the persistent identity
@@ -157,10 +176,18 @@ before any connection is changed. For matching profiles, notes from the backup f
 Different nonempty notes are a conflict.
 .TP
 .B config show [\-\-json]
-Show effective settings and their sources. Token values stay private.
+Show effective settings and their sources. The relay_public field identifies
+built-in public hosts. Token values stay private.
 .TP
-.B config set-relay URL
-Save this user's preferred relay address.
+.B config relays [\-\-json]
+List built-in public Iroh relay names and HTTPS addresses offline.
+.TP
+.B config set-relay URL_OR_REGION
+Save this user's preferred relay address. Choose the same region on both peers.
+The names public\-eu (also public), public\-us\-east, public\-us\-west and
+public\-ap also work with profile save \-\-relay and IROH_RELAY_URL.
+Profiles and new invitation links store the resolved URL. There is no automatic
+failover. A public relay operator can observe network addresses and endpoint IDs.
 .TP
 .B config reset-relay
 Remove the user's relay override and return to inherited settings.
@@ -168,6 +195,7 @@ Remove the user's relay override and return to inherited settings.
 .B config set-token [\-\-relay URL]
 Read the token from a hidden prompt or standard input. Store it in the
 current user's private configuration directory for this relay.
+Built-in public hosts ignore stored and environment tokens and reject this command.
 .TP
 .B issue-invite \-\-name NAME \-\-client ID [\-\-service-user USER] [\-\-share]
 Use an existing authorized connection to issue an invitation on its receiver.
@@ -329,7 +357,7 @@ overrides the system-wide configuration path.
 .B IROH_RELAY_URL
 and
 .B IROH_RELAY_ACCESS_TOKEN
-override the configured relay URL and token.
+override the configured default URL and its private token.
 .B XDG_CONFIG_HOME
 and
 .B XDG_STATE_HOME

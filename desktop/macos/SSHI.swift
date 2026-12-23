@@ -36,6 +36,89 @@ struct ReleaseUpdate: Decodable {
 
 struct RelaySettings: Decodable {
     let relay_url: String?
+
+    static func current() throws -> String {
+        let data = try Client.run(["config", "show", "--json"])
+        return try JSONDecoder().decode(Self.self, from: data).relay_url ?? ""
+    }
+}
+
+struct PublicRelay: Decodable, Identifiable {
+    let id: String
+    let url: String
+
+    // The bundled CLI gets the actual hosts from its version of Iroh.
+    static let regions: [PublicRelay] = {
+        guard let data = try? Client.run(["config", "relays", "--json"]),
+              let regions = try? JSONDecoder().decode([PublicRelay].self, from: data) else { return [] }
+        return regions
+    }()
+
+    func title(_ language: AppLanguage) -> String {
+        switch id {
+        case "public-eu": return language("Европа", "Europe")
+        case "public-us-east": return language("США — восток", "US East")
+        case "public-us-west": return language("США — запад", "US West")
+        case "public-ap": return language("Азиатско-Тихоокеанский регион", "Asia Pacific")
+        default: return id
+        }
+    }
+
+    static func address(_ input: String) -> String {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = value == "public" ? "public-eu" : value
+        return regions.first { $0.id == id }?.url ?? value
+    }
+
+    private static func host(_ value: String) -> String? {
+        guard var name = URLComponents(string: value)?.host?.lowercased() else { return nil }
+        while name.last == "." { name.removeLast() }
+        return name
+    }
+
+    private static let hosts = Set(regions.compactMap { host($0.url) })
+
+    static func isPublic(_ input: String) -> Bool {
+        // Match by host even for a manually entered path, port or final DNS dot.
+        guard let name = host(address(input)) else { return false }
+        return hosts.contains(name)
+    }
+}
+
+struct RelayAddressField: View {
+    let title: String
+    @Binding var relay: String
+    let language: AppLanguage
+
+    var body: some View {
+        HStack {
+            TextField(title, text: $relay)
+            Menu(language("Публичный relay", "Public relay")) {
+                ForEach(PublicRelay.regions) { region in
+                    Button(region.title(language)) { relay = region.url }
+                }
+            }
+            .fixedSize()
+            .disabled(PublicRelay.regions.isEmpty)
+            .help(language("Выберите один регион на обоих компьютерах.", "Choose the same region on both computers."))
+        }
+    }
+}
+
+struct RelayTokenField: View {
+    let title: String
+    let relay: String
+    @Binding var token: String
+    let language: AppLanguage
+
+    var body: some View {
+        if PublicRelay.isPublic(relay) {
+            Text(language("Публичный relay · токен не нужен", "Public relay · no token needed"))
+                .foregroundColor(.secondary)
+        } else {
+            SecureField(title, text: $token)
+        }
+    }
 }
 
 struct ClientError: LocalizedError {
@@ -990,13 +1073,19 @@ struct Editor: View {
         }
     }
 
+    private var tokenBlocked: Bool {
+        guard case .token = panel else { return false }
+        return relay.isEmpty || PublicRelay.isPublic(relay)
+    }
+
     @ViewBuilder private var form: some View {
         switch panel {
         case .edit:
             TextField(language("Имя", "Name"), text: $name)
             TextField(language("Пользователь SSH", "SSH user"), text: $user)
             TextField("Endpoint ID", text: $endpoint)
-            TextField(language("Relay (из настроек, если пусто)", "Relay (leave blank to use settings)"), text: $relay)
+            RelayAddressField(title: language("Relay (из настроек, если пусто)", "Relay (leave blank to use settings)"),
+                              relay: $relay, language: language)
         case .recent:
             if recent.isEmpty {
                 Text(language("Здесь появятся успешные SSH-подключения.", "Successful SSH connections will appear here.")).foregroundColor(.secondary)
@@ -1008,9 +1097,13 @@ struct Editor: View {
                 }
                 TextField(language("Имя", "Name"), text: $name)
             }
-        case .token(let p):
-            Text(p.relay.isEmpty ? language("Relay из настроек SSHI", "Relay from SSHI settings") : p.relay).foregroundColor(.secondary)
-            SecureField(language("Новый токен", "New token"), text: $token)
+        case .token:
+            if relay.isEmpty {
+                Text(language("Сначала укажите адрес relay в настройках.", "Set a relay address in Settings first."))
+            } else {
+                Text(relay).foregroundColor(.secondary)
+                RelayTokenField(title: language("Новый токен", "New token"), relay: relay, token: $token, language: language)
+            }
         case .invite(let p):
             TextField(language("Endpoint ID нового ПК", "New computer’s Endpoint ID"), text: $endpoint)
             TextField(language("Пользователь службы (по умолчанию \(p.user))", "Service user (default: \(p.user))"), text: $user)
@@ -1019,8 +1112,9 @@ struct Editor: View {
                 Text(verbatim: "Русский").tag(AppLanguage.russian)
                 Text(verbatim: "English").tag(AppLanguage.english)
             }
-            TextField(language("Relay по умолчанию", "Default relay"), text: $relay)
-            SecureField(language("Заменить токен (пусто — оставить текущий)", "Replace token (leave blank to keep it)"), text: $token)
+            RelayAddressField(title: language("Relay по умолчанию", "Default relay"), relay: $relay, language: language)
+            RelayTokenField(title: language("Заменить токен (пусто — оставить текущий)", "Replace token (leave blank to keep it)"),
+                            relay: relay, token: $token, language: language)
             Link(language.whatsNew, destination: AppLanguage.releaseNotes)
             HStack {
                 Button(language("Проверить обновления", "Check for updates")) {
@@ -1072,9 +1166,13 @@ struct Editor: View {
             } catch { self.error = error.localizedDescription }
         case .settings:
             do {
-                let data = try Client.run(["config", "show", "--json"])
-                originalRelay = try JSONDecoder().decode(RelaySettings.self, from: data).relay_url ?? ""
+                originalRelay = try RelaySettings.current()
                 relay = originalRelay
+            } catch { self.error = error.localizedDescription }
+        case .token(let profile):
+            do {
+                if profile.relay.isEmpty { relay = try RelaySettings.current() }
+                else { relay = profile.relay }
             } catch { self.error = error.localizedDescription }
         default: break
         }
@@ -1085,16 +1183,19 @@ struct Editor: View {
             switch panel {
             case .edit(let old):
                 var args = ["profile", "save", "--name", name, "--user", user, "--endpoint", endpoint, "--previous", old.name]
-                if !relay.isEmpty { args += ["--relay", relay] }
+                let address = PublicRelay.address(relay)
+                if !address.isEmpty { args += ["--relay", address] }
                 try Client.run(args)
                 try workspace.reload(select: name)
             case .settings:
-                if !token.isEmpty { try Client.run(["config", "set-token", "--relay", relay], input: token + "\n") }
-                if relay != originalRelay { try Client.run(["config", "set-relay", relay]) }
-            case .token(let p):
-                var args = ["config", "set-token"]
-                if !p.relay.isEmpty { args += ["--relay", p.relay] }
-                try Client.run(args, input: token + "\n")
+                let address = PublicRelay.address(relay)
+                if !token.isEmpty && !PublicRelay.isPublic(address) {
+                    try Client.run(["config", "set-token", "--relay", address], input: token + "\n")
+                }
+                if address != originalRelay { try Client.run(["config", "set-relay", address]) }
+            case .token:
+                guard !tokenBlocked else { return }
+                try Client.run(["config", "set-token", "--relay", relay], input: token + "\n")
             case .recent:
                 guard let selection = selectedRecent, let split = selection.lastIndex(of: "@") else {
                     throw ClientError(message: language("Выберите подключение.", "Select a connection."))
@@ -1135,11 +1236,12 @@ struct Editor: View {
                 }
                 Spacer()
                 Button(language("Отмена", "Cancel")) { workspace.sheet = nil }.keyboardShortcut(.cancelAction)
-                Button(primary) { save() }.keyboardShortcut(.defaultAction).disabled(forwardError != nil)
+                Button(primary) { save() }.keyboardShortcut(.defaultAction).disabled(forwardError != nil || tokenBlocked)
             }
         }.padding(24).frame(width: panelWidth)
         .environment(\.locale, Locale(identifier: language.rawValue))
         .onAppear { load() }
+        .onChange(of: relay) { _ in token = "" }
     }
 }
 

@@ -1,16 +1,16 @@
 use std::{io as std_io, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use iroh::EndpointId;
+use iroh::{EndpointId, endpoint::Connection};
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 
 use crate::{
     invite::Code,
-    tunnel::{ClientNotAllowed, SharedTunnel},
+    tunnel::{ClientNotAllowed, SHARED_ALPN, SharedTunnel},
 };
 
 const READY: u8 = 1;
@@ -90,6 +90,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut sessions = JoinSet::new();
+    // The short-lived client broker already waits for the next local command.
+    // Keep just the last shared transport alive during that window. SharedTunnel
+    // still looks it up by peer, and the receiver authorizes each new stream.
+    let mut recent = None;
+    let mut deadline = Instant::now() + idle.unwrap_or_default();
     loop {
         tokio::select! {
             biased;
@@ -97,14 +102,26 @@ where
                 let local = local.context("accept local sshi client")?;
                 let tunnel = tunnel.clone();
                 sessions.spawn(async move {
-                    if let Err(error) = forward(local, &tunnel, token).await {
-                        eprintln!("local sshi client: {error:#}");
+                    match forward(local, &tunnel, token).await {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            eprintln!("local sshi client: {error:#}");
+                            None
+                        }
                     }
                 });
             }
-            _ = sessions.join_next(), if !sessions.is_empty() => {}
-            _ = sleep(idle.unwrap_or_default()), if idle.is_some() && sessions.is_empty() => {
-                return Ok(());
+            finished = sessions.join_next(), if !sessions.is_empty() => {
+                if let Some(window) = idle {
+                    recent = finished.and_then(Result::ok).flatten();
+                    deadline = Instant::now() + window;
+                }
+            }
+            _ = sleep_until(deadline), if idle.is_some() && (recent.is_some() || sessions.is_empty()) => {
+                recent = None;
+                if sessions.is_empty() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -114,7 +131,7 @@ async fn forward(
     mut local: impl AsyncRead + AsyncWrite + Unpin,
     tunnel: &SharedTunnel,
     token: Option<[u8; 32]>,
-) -> Result<()> {
+) -> Result<Option<Arc<Connection>>> {
     let request = timeout(START_TIMEOUT, async {
         if let Some(expected) = token {
             let mut actual = [0; 32];
@@ -146,19 +163,19 @@ async fn forward(
                 Err(error) => return reject(&mut local, error).await,
             }
             local.shutdown().await?;
-            return Ok(());
+            return Ok(None);
         }
     };
     let opened = tokio::select! {
         result = tunnel.open(peer) => result,
         input = local.read_u8() => {
             if input.is_err_and(|error| error.kind() == std_io::ErrorKind::UnexpectedEof) {
-                return Ok(());
+                return Ok(None);
             }
             bail!("local client closed or sent SSH bytes before the tunnel was ready");
         }
     };
-    let (_connection, send, recv) = match opened {
+    let (connection, send, recv) = match opened {
         Ok(tunnel) => tunnel,
         Err(error) => return reject(&mut local, error).await,
     };
@@ -166,10 +183,13 @@ async fn forward(
     io::copy_bidirectional(&mut local, &mut io::join(recv, send))
         .await
         .context("forward local SSH stream")?;
-    Ok(())
+    Ok((connection.alpn() == SHARED_ALPN).then_some(connection))
 }
 
-async fn reject(local: &mut (impl AsyncWrite + Unpin), error: anyhow::Error) -> Result<()> {
+async fn reject(
+    local: &mut (impl AsyncWrite + Unpin),
+    error: anyhow::Error,
+) -> Result<Option<Arc<Connection>>> {
     let status = if error.is::<ClientNotAllowed>() {
         DENIED
     } else {
@@ -178,5 +198,5 @@ async fn reject(local: &mut (impl AsyncWrite + Unpin), error: anyhow::Error) -> 
     local.write_u8(status).await?;
     local.write_all(format!("{error:#}").as_bytes()).await?;
     local.shutdown().await?;
-    Ok(())
+    Ok(None)
 }

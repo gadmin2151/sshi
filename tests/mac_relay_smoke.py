@@ -70,6 +70,26 @@ def listening(port):
         return False
 
 
+def check_private_relay(sshi, url, env):
+    def settings():
+        return json.loads(command([sshi, "config", "show", "--json"], env).stdout)
+
+    original = settings()
+    override = Path(original["relay_override_file"])
+    assert original["relay_source"] == "system" and not override.exists()
+    try:
+        command([sshi, "relay", url, "--check"], env)
+        assert settings() == original and not override.exists(), "--check changed the default relay"
+        command([sshi, "relay", url], env)
+        selected = settings()
+        assert selected["relay_source"] == "user" and selected["relay_url"] == url
+        assert not selected["relay_public"] and override.read_text().strip() == url
+    finally:
+        command([sshi, "config", "reset-relay"], env)
+    assert settings() == original and not override.exists()
+    print("Private loopback relay checked, saved, reloaded and reset", flush=True)
+
+
 def smoke(base):
     sshi, relay = shutil.which("sshi"), shutil.which("iroh-relay")
     if not sshi or not relay:
@@ -124,6 +144,7 @@ def smoke(base):
         relay_log = base / "relay.log"
         daemon = jobs.enter_context(background([relay, "--dev", "--config-path", relay_config], env, relay_log))
         wait("loopback relay", lambda: listening(relay_port), daemon, relay_log)
+        check_private_relay(sshi, url, tx)
         ssh_log = base / "sshd.log"
         daemon = jobs.enter_context(background(["/usr/sbin/sshd", "-D", "-e", "-f", ssh_config], env, ssh_log))
         wait("loopback sshd", lambda: listening(ssh_port), daemon, ssh_log)
@@ -144,8 +165,14 @@ def smoke(base):
         print("First interactive login prompted, accepted a hidden code and authenticated", flush=True)
         code = command([sshi, "invite", client], rx).stdout
         command([sshi, "invitation", "redeem", "--endpoint", receiver], tx, data=code)
-        assert command(connect + ["true"], tx).returncode == 0
+        baseline = rx_log.read_text().count(f"Shared iroh connection from {client}")
+        for _ in range(2):
+            assert command(connect + ["true"], tx).returncode == 0
+        assert rx_log.read_text().count(f"Shared iroh connection from {client}") == baseline + 1
         command([sshi, "revoke-invite", client], rx)
+        denied = command(connect + ["true"], tx, check=False)
+        assert denied.returncode != 0 and b"not allowed" in denied.stderr
+        print("Sequential SSH sessions reused the tunnel and revocation blocked the next stream", flush=True)
         wait("first broker shutdown", lambda: not (base / "tx/sshi/proxy.sock").exists(), timeout=15)
         link = command([sshi, "invite", client, "--share", "--user", user], rx).stdout
         preview = command([sshi, "invitation", "inspect"], tx, data=link)

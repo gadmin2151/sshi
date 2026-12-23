@@ -84,7 +84,7 @@ jobs:
           sshi --version
           systemd-analyze verify /usr/lib/systemd/system/sshid.service
           xvfb-run -a sshi-desktop --smoke-test
-          for test in profile_clicks gtk_forward gtk_invitation gtk_files; do
+          for test in profile_clicks gtk_forward gtk_invitation gtk_files gtk_profiles; do
             if ! xvfb-run -a /usr/bin/python3 "tests/$test.py" /usr/bin/sshi > "$RUNNER_TEMP/gtk-test.log" 2>&1; then
               tail -15 "$RUNNER_TEMP/gtk-test.log" | while IFS= read -r line; do echo "::error::$line"; done
               exit 1

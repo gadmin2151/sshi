@@ -113,6 +113,9 @@ pub fn run(action: Profiles) -> Result<()> {
             relay,
             previous,
         } => {
+            // Keep backups and shared profiles readable by clients predating aliases.
+            let relay =
+                iroh_ssh::relays::preset(&relay).map_or(relay, |preset| preset.url.to_string());
             let mut profile = Profile {
                 name,
                 user,

@@ -57,6 +57,19 @@ def run(binary):
         assert dialog.mode.get_active_id() == "invite"
         assert dialog.endpoint.get_visible() and dialog.code.get_visible()
         assert not dialog.submit.get_sensitive()
+        picker = dialog.relay.get_parent().get_children()[1]
+        choices = picker.get_popup().get_children()
+        assert len(choices) == 4
+        dialog.token.set_text("example")
+        choices[0].activate()
+        eu = app.public_relays()["public-eu"]
+        assert dialog.relay.get_text() == eu
+        assert not dialog.token_panel.get_sensitive() and not dialog.token.get_text()
+        assert app.is_public_relay(eu.replace("./", "/"))
+        assert app.ConnectionDialog.same_relay(eu, "public")
+        assert app.ConnectionDialog.same_relay(eu, eu.replace("./", "/"))
+        dialog.relay.set_text("")
+        assert dialog.token_panel.get_sensitive()
         dialog.endpoint.set_text(receiver)
         dialog.user.set_text("guest")
         dialog.name.set_text("Office")
@@ -82,6 +95,10 @@ def run(binary):
     try:
         dialog.user.set_text("manual-login")
         dialog.code.set_text(link)
+        picker = dialog.relay.get_parent().get_children()[1]
+        assert not picker.get_sensitive()
+        picker.get_popup().get_children()[0].activate()
+        assert dialog.relay.get_text() == "https://example.org/"
         assert dialog.name.get_placeholder_text() == f"guest@{receiver[:12]}"
         dialog.code.set_text("sshi://invite/v1?broken")
         assert not dialog.submit.get_sensitive() and not dialog.endpoint.get_text()
@@ -133,6 +150,23 @@ def run(binary):
         settle(dialog)
         assert "изменилось" in dialog.result.get_text() and len(calls) == previous_redemptions
         assert all(p["name"] != "Office" for p in json.loads(real_cli("profile", "list", "--json")))
+    finally:
+        dialog.destroy()
+    dialog = app.ConnectionDialog(manager)
+    try:
+        dialog.mode.set_active_id("manual")
+        dialog.endpoint.set_text(receiver)
+        dialog.user.set_text("guest")
+        dialog.name.set_text("Public profile")
+        dialog.relay.get_parent().get_children()[1].get_popup().get_children()[0].activate()
+        dialog.start()
+        settle(dialog)
+        saved = json.loads(real_cli("profile", "list", "--json"))
+        assert next(p for p in saved if p["name"] == "Public profile")["relay"] == eu
+        real_cli("config", "set-relay", "public")
+        inherited_dialog = app.ConnectionDialog(manager)
+        assert not inherited_dialog.token_panel.get_sensitive()
+        inherited_dialog.destroy()
     finally:
         dialog.destroy()
         manager.destroy()

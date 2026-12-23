@@ -1,6 +1,6 @@
 # Сборка SSHI
 
-Версия пакетов берётся из `Cargo.toml`. Для выпуска 0.5.2 используется Rust 1.96 и зафиксированный `Cargo.lock`.
+Версия пакетов берётся из `Cargo.toml`. Для выпуска 0.5.3 используется Rust 1.96 и зафиксированный `Cargo.lock`.
 
 ## Linux
 
@@ -18,14 +18,14 @@ Docker Buildx собирает три DEB с glibc из Debian 11. Для RPM и
 
 ```sh
 docker buildx build --platform linux/amd64 -f packaging/Dockerfile --output type=local,dest=dist .
-sh packaging/build-rpm.sh dist/sshi_0.5.2_amd64.deb
-sh packaging/build-rpm.sh dist/sshi_0.5.2_arm64.deb
+sh packaging/build-rpm.sh dist/sshi_0.5.3_amd64.deb
+sh packaging/build-rpm.sh dist/sshi_0.5.3_arm64.deb
 ```
 
 На Arch Linux или CachyOS установите `base-devel` и соберите пакет для pacman из готового amd64 DEB под обычным пользователем.
 
 ```sh
-bash packaging/build-arch.sh dist/sshi_0.5.2_amd64.deb dist
+bash packaging/build-arch.sh dist/sshi_0.5.3_amd64.deb dist
 ```
 
 ## Windows x64
@@ -59,10 +59,24 @@ Workflow в `.github/workflows/release.yml` собирает и проверяе
 
 ```sh
 cargo install --locked --version 1.5.0 --debug --features server iroh-relay
-tests/run-relay-smoke.sh dist/sshi_0.5.2_amd64.deb
+tests/run-relay-smoke.sh dist/sshi_0.5.3_amd64.deb
 ```
 
 Тест запускает отдельные SSH-сервер и relay, создаёт временные идентичности, активирует и отзывает приглашение, проверяет интерактивный вход, код возврата удалённой команды, параллельные сеансы и передачу данных через `-L`, `-R` и `-D`. Все три режима также проверяются через команду `sshi forward`, которую запускает графический клиент.
+
+Для проверки повторного подключения в `tests/mac_relay_smoke.py` две последовательные команды OpenSSH должны создать один общий туннель. После отзыва доступа следующая команда должна получить отказ. Скрипту нужны `sshi` и `iroh-relay` в `PATH`, локальный OpenSSH и возможность слушать порты на loopback.
+
+Для проверки открытого relay запустите тест вручную. Он выходит в интернет и передаёт публичному узлу временные Endpoint ID. Он использует отдельные настройки, тестовый ответчик на loopback и данные `ping` и `pong`. Рабочая служба и доступ к SSH для этого теста не нужны.
+
+```sh
+cargo build --release --locked --bins
+target/release/sshi config relays
+python3 tests/public_relay.py target/release/sshi --public public-eu
+```
+
+Тест проверяет отказ до выдачи доступа, повторное принятие одной ссылки, два обмена через один транспорт и отказ после отзыва. Для других регионов подставьте имя из `config relays`. В стандартном CI обращения к публичным relay нет.
+
+Команда `cargo test --locked download_inspects_each_source_once` проверяет количество запросов `LSTAT` к тестовому серверу SFTP в памяти. Для одного файла и каталога с 16 файлами достаточно 18 запросов. Тест `download_rejects_links_short_reads_and_existing_targets` проверяет отказ при ссылках, укороченном ответе и занятом имени назначения.
 
 После установки пакета проверьте выбор карточек, форму проброса и переключение языка. Для GTK используйте следующие команды.
 
@@ -70,6 +84,10 @@ tests/run-relay-smoke.sh dist/sshi_0.5.2_amd64.deb
 xvfb-run -a /usr/bin/python3 tests/profile_clicks.py /usr/bin/sshi
 xvfb-run -a /usr/bin/python3 tests/gtk_forward.py /usr/bin/sshi
 xvfb-run -a /usr/bin/python3 tests/gtk_invitation.py /usr/bin/sshi
+xvfb-run -a /usr/bin/python3 tests/gtk_profiles.py
+xvfb-run -a /usr/bin/python3 tests/gtk_profiles.py --benchmark
 ```
+
+Тест профилей проверяет выбор карточек после правок и фильтрации. Режим `--benchmark` замеряет обработчики GTK на 500 синтетических профилях. Время включает разбор JSON. Запуск внешнего CLI и отрисовка в замер не входят.
 
 На Apple Silicon выполните `bash desktop/macos/test-clicks.sh` в графическом сеансе.

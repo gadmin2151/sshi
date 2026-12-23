@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """GTK client for the same SSHI profiles, settings and sessions used by the CLI."""
+from functools import lru_cache
 import getpass
 import ipaddress
 import json
@@ -30,7 +31,7 @@ if not os.path.isfile(SSHI):
     SSHI = shutil.which("sshi") or "sshi"
 
 LANGUAGE_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "sshi/desktop-language"
-RELEASE_URL = "https://github.com/gadmin2151/sshi/releases/tag/v0.5.2"
+RELEASE_URL = "https://github.com/gadmin2151/sshi/releases/tag/v0.5.3"
 
 
 def read_language():
@@ -183,6 +184,59 @@ def cli(*args, stdin=None, timeout=8):
     if result.returncode != 0:
         raise ValueError(result.stderr.strip() or tr("Команда SSHI завершилась с ошибкой.", "The SSHI command failed."))
     return result.stdout.strip()
+
+
+@lru_cache(maxsize=1)
+def public_relays():
+    # Read the built-in list once, when a relay editor is first opened.
+    try:
+        return {r["id"]: r["url"] for r in json.loads(cli("config", "relays", "--json"))}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {}  # Older CLI versions still accept an explicit URL.
+
+
+def relay_address(text):
+    text = text.strip()
+    return public_relays().get("public-eu" if text == "public" else text, text)
+
+
+def is_public_relay(text):
+    try:
+        host = (urlsplit(relay_address(text)).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return bool(host) and any(host == urlsplit(url).hostname.rstrip(".") for url in public_relays().values())
+
+
+def relay_row(entry):
+    if not public_relays():
+        return entry
+    row = box()
+    entry.set_hexpand(True)
+    row.add(entry)
+    menu = Gtk.Menu()
+    regions = {
+        "public-eu": tr("Европа", "Europe"),
+        "public-us-east": tr("США, восток", "US East"),
+        "public-us-west": tr("США, запад", "US West"),
+        "public-ap": tr("Азия и Тихий океан", "Asia Pacific"),
+    }
+    for region, url in public_relays().items():
+        item = Gtk.MenuItem(label=regions.get(region, region))
+        item.set_tooltip_text(url)
+        item.connect("activate", lambda _, address=url: entry.get_editable() and entry.set_text(address))
+        menu.append(item)
+    menu.show_all()
+    button = Gtk.MenuButton(label=tr("Публичный relay ▾", "Public relay ▾"))
+    button.set_tooltip_text(tr("Выберите тот же регион, что и на получателе. Токен не нужен.",
+                               "Use the receiver’s region. No relay token is needed."))
+    button.set_popup(menu)
+    button.set_sensitive(entry.get_editable())
+    entry.connect("notify::editable", lambda field, *_: button.set_sensitive(field.get_editable()))
+    row.add(button)
+    return row
+
+
 
 
 def background(work, completed):
@@ -1335,13 +1389,13 @@ class ConnectionDialog(Gtk.Dialog):
         form = Gtk.Grid(column_spacing=12, row_spacing=5, column_homogeneous=True)
         self.body.add(form)
 
-        def field(row, col, width, heading, hint, secret=False):
+        def field(row, col, width, heading, hint, relay=False):
             caption = label(heading, "sshi-section")
-            item = Gtk.Entry(placeholder_text=hint, visibility=not secret, hexpand=True)
+            item = Gtk.Entry(placeholder_text=hint, hexpand=True)
             item.set_activates_default(True)
             caption.set_mnemonic_widget(item)
             form.attach(caption, col, row, width, 1)
-            form.attach(item, col, row + 1, width, 1)
+            form.attach(relay_row(item) if relay else item, col, row + 1, width, 1)
             return item
 
         self.code_label = label(tr("Код или ссылка приглашения", "Invitation code or link"), "sshi-section")
@@ -1360,7 +1414,11 @@ class ConnectionDialog(Gtk.Dialog):
         styled(self.endpoint, "sshi-mono")
         self.user = field(4, 0, 1, tr("Пользователь SSH", "SSH user"), tr("Например, pi", "For example, pi"))
         self.name = field(4, 1, 1, tr("Имя подключения", "Connection name"), tr("Необязательно", "Optional"))
-        self.relay = field(6, 0, 2, "Relay", tr("Из настроек SSHI", "From SSHI settings"))
+        self.relay = field(6, 0, 2, "Relay", tr("Из настроек SSHI", "From SSHI settings"), relay=True)
+        try:
+            self.default_public = json.loads(cli("config", "show", "--json")).get("relay_public", False)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.default_public = False
         self.token_panel = Gtk.Expander(label=tr("Токен relay · если требуется", "Relay token · if required"))
         self.token = Gtk.Entry(visibility=False, placeholder_text=tr("Токен доступа к этому relay", "Access token for this relay"))
         self.token.get_accessible().set_name(tr("Токен relay", "Relay token"))
@@ -1397,10 +1455,16 @@ class ConnectionDialog(Gtk.Dialog):
         self.connect("delete-event", lambda *_: self.pending)
         self.show_all()
         self.refresh()
+        self.relay_changed()
         self.code.grab_focus()
 
     def relay_changed(self, *_):
         self.token.set_text("")
+        route = self.relay.get_text().strip()
+        public = is_public_relay(route) if route else self.default_public
+        self.token_panel.set_sensitive(not public)
+        self.token_panel.set_label(tr("Для публичного relay токен не нужен", "Public relays need no token") if public
+                                   else tr("Токен relay · если требуется", "Relay token · if required"))
         self.validate()
 
     def paste_invitation(self):
@@ -1479,8 +1543,9 @@ class ConnectionDialog(Gtk.Dialog):
     def same_relay(left, right):
         # A missing root slash and the default HTTP(S) port describe the same relay.
         def parts(text):
-            url = urlsplit(text)
-            return url.scheme, url.hostname, url.port or {"https": 443, "http": 80}.get(url.scheme), url.path or "/", url.query, url.fragment
+            url = urlsplit(relay_address(text))
+            host = url.hostname.rstrip(".") if url.hostname and is_public_relay(text) else url.hostname
+            return url.scheme, host, url.port or {"https": 443, "http": 80}.get(url.scheme), url.path or "/", url.query, url.fragment
         return parts(left) == parts(right)
 
     def validate(self, *_):
@@ -1504,6 +1569,7 @@ class ConnectionDialog(Gtk.Dialog):
         code = self.code.get_text().strip()
         ep, user, relay = (e.get_text().strip() for e in (self.endpoint, self.user, self.relay))
         ep = ep.lower()
+        relay = relay_address(relay)
         name = self.name.get_text().strip() or self.name.get_placeholder_text()
         token = self.token.get_text()
         invite = self.mode.get_active_id() == "invite"
@@ -1628,6 +1694,7 @@ class Window(Gtk.Window):
         self.cards.set_valign(Gtk.Align.START)
         self.cards.set_activate_on_single_click(False)
         self.cards.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.search_query = ""
         self.cards.set_filter_func(self.matches)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -1698,6 +1765,7 @@ class Window(Gtk.Window):
         self.menu_button.set_popup(menu)
         if previous:
             previous.destroy()
+        self.displayed_card = None  # Recreate translated controls even when selection is unchanged.
         self.card_selected()
 
     def safe(self, callback):
@@ -1716,21 +1784,24 @@ class Window(Gtk.Window):
         dialog.destroy()
 
     def matches(self, card):
-        text = self.search.get_text().strip().casefold()
-        profile = card.profile
-        return text in profile["name"].casefold() or text in (profile["user"] + "@" + profile["endpoint"]).casefold()
+        return self.search_query in card.search_name or self.search_query in card.search_destination
 
     def selected_card(self):
         return next(iter(self.cards.get_selected_children()), None)
 
     def filter_cards(self, *_):
         self.reset_clicks()
-        self.cards.invalidate_filter()
-        visible = [card for card in self.cards.get_children() if card.get_child_visible()]
-        if not visible:
-            self.cards.unselect_all()
-        elif self.selected_card() not in visible:
-            self.cards.select_child(visible[0])
+        query = self.search.get_text().strip().casefold()
+        if query != self.search_query:
+            self.search_query = query
+            self.cards.invalidate_filter()
+        selected = self.selected_card()
+        if selected is None or not selected.get_child_visible():
+            first = next((card for card in self.cards.get_children() if card.get_child_visible()), None)
+            if first:
+                self.cards.select_child(first)
+            elif selected:
+                self.cards.unselect_all()
         self.card_selected()
 
     def cancel_rename(self):
@@ -1748,6 +1819,9 @@ class Window(Gtk.Window):
         card = self.selected_card()
         if card != self.clicked_card:
             self.reset_clicks()
+        if card is not None and card is self.displayed_card:
+            return
+        self.displayed_card = card
         self.show_profile(card.profile if card else None)
 
     def focus_changed(self, _, widget):
@@ -1809,33 +1883,48 @@ class Window(Gtk.Window):
         selected = self.selected_card()
         name = select if select is not None else selected.profile["name"] if selected else None
         data = json.loads(cli("profile", "list", "--json"))
-        self.profiles = sorted(data, key=lambda p: p["name"].casefold())
+        # Keep unchanged widgets and their profile objects (also used by menu callbacks).
+        # Break casefold ties consistently so retained cards never need reordering.
+        profiles = sorted(data, key=lambda p: (p["name"].casefold(), p["name"]))
+        incoming = {p["name"]: p for p in profiles}
+        cards = {}
+        for card in self.cards.get_children():
+            key = card.profile["name"]
+            if card.profile == incoming.get(key):
+                cards[key] = card
+            else:
+                self.cards.remove(card)
+        for index, p in enumerate(profiles):
+            if p["name"] not in cards:
+                card = self.profile_card(p)
+                cards[p["name"]] = card
+                self.cards.insert(card, index)
+                card.show_all()
+        self.profiles = [cards[p["name"]].profile for p in profiles]
         if select is not None:
             self.search.set_text("")
-        for card in self.cards.get_children():
-            self.cards.remove(card)
-        chosen = None
-        for p in self.profiles:
-            card = Gtk.FlowBoxChild()
-            card.profile = p
-            card.set_size_request(218, -1)
-            card.get_accessible().set_name(p["name"])
-            card.set_tooltip_text(p["name"] + "\n" + p["user"] + "@" + p["endpoint"])
-            content = box(False, 12)
-            content.set_valign(Gtk.Align.CENTER)
-            content.pack_start(self.host_badge(p, 30), False, False, 0)
-            info = box(True, 5)
-            info.add(label(p["name"], "sshi-host-name"))
-            info.add(label(p["user"] + " · " + p["endpoint"][:8] + "…", "sshi-muted", "sshi-mono"))
-            content.pack_start(info, True, True, 0)
-            card.add(content)
-            self.cards.add(card)
-            if p["name"] == name:
-                chosen = card
-        self.cards.show_all()
-        if chosen:
-            self.cards.select_child(chosen)
+        if name in cards and cards[name] is not selected:
+            self.cards.select_child(cards[name])
         self.filter_cards()
+
+    def profile_card(self, p):
+        card = Gtk.FlowBoxChild()
+        card.profile = p
+        destination = p["user"] + "@" + p["endpoint"]
+        card.search_name = p["name"].casefold()
+        card.search_destination = destination.casefold()
+        card.set_size_request(218, -1)
+        card.get_accessible().set_name(p["name"])
+        card.set_tooltip_text(p["name"] + "\n" + destination)
+        content = box(False, 12)
+        content.set_valign(Gtk.Align.CENTER)
+        content.pack_start(self.host_badge(p, 30), False, False, 0)
+        info = box(True, 5)
+        info.add(label(p["name"], "sshi-host-name"))
+        info.add(label(p["user"] + " · " + p["endpoint"][:8] + "…", "sshi-muted", "sshi-mono"))
+        content.pack_start(info, True, True, 0)
+        card.add(content)
+        return card
 
     def host_badge(self, profile, size):
         # A profile gets a consistent accent without adding fields to saved data.
@@ -2000,7 +2089,7 @@ class Window(Gtk.Window):
             (tr("Имя", "Name"), profile["name"], tr("Имя подключения", "Connection name"), False),
         ], save, primary=tr("Переименовать", "Rename"))
 
-    def fields(self, title, rows, submit, remove=None, primary=None, parent=None):
+    def fields(self, title, rows, submit, remove=None, primary=None, parent=None, relay_index=None, token_index=None):
         dialog = Gtk.Dialog(title=title, transient_for=parent or self, modal=True)
         dialog.add_button(tr("Отмена", "Cancel"), Gtk.ResponseType.CANCEL)
         dialog.add_button(primary or tr("Сохранить", "Save"), Gtk.ResponseType.OK)
@@ -2014,8 +2103,15 @@ class Window(Gtk.Window):
             title.set_mnemonic_widget(entry)
             entry.set_width_chars(38)
             entry.set_activates_default(True)
-            grid.attach(entry, 1, i, 1, 1)
+            grid.attach(relay_row(entry) if i == relay_index else entry, 1, i, 1, 1)
             entries.append(entry)
+        if relay_index is not None and token_index is not None:
+            def update_token(relay):
+                token = entries[token_index]
+                token.set_text("")
+                token.set_sensitive(not is_public_relay(relay.get_text()))
+            entries[relay_index].connect("changed", update_token)
+            update_token(entries[relay_index])
         if remove:
             dialog.add_button(tr("Удалить…", "Delete…"), Gtk.ResponseType.REJECT)
         dialog.get_content_area().add(grid)
@@ -2053,7 +2149,7 @@ class Window(Gtk.Window):
             (tr("Пользователь SSH", "SSH user"), old.get("user", ""), "user", False),
             ("Endpoint ID", old.get("endpoint", ""), tr("64 символа", "64 characters"), False),
             ("Relay", old.get("relay", ""), tr("Из настроек SSHI", "From SSHI settings"), False),
-        ], save, (lambda: self.remove(p)) if p else None)
+        ], save, (lambda: self.remove(p)) if p else None, relay_index=3)
 
     def remove(self, p):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.NONE,
@@ -2157,7 +2253,7 @@ class Window(Gtk.Window):
         relay = action(tr("Настройки relay…", "Relay settings…"), lambda: self.safe(lambda: self.relay_settings(dialog)),
                        "network-server-symbolic")
         grid.attach(relay, 0, 1, 2, 1)
-        release = Gtk.LinkButton.new_with_label(RELEASE_URL, tr("Что нового в 0.5.2", "What’s new in 0.5.2"))
+        release = Gtk.LinkButton.new_with_label(RELEASE_URL, tr("Что нового в 0.5.3", "What’s new in 0.5.3"))
         release.set_halign(Gtk.Align.START)
         grid.attach(release, 0, 2, 2, 1)
         check = action(tr("Проверить обновления", "Check for updates"), self.check_updates)
@@ -2188,9 +2284,12 @@ class Window(Gtk.Window):
         self.fields(tr("Настройки relay", "Relay settings"), [
             (tr("Relay по умолчанию", "Default relay"), current.get("relay_url") or "", "https://relay.example.org/", False),
             (tr("Заменить токен", "Replace token"), "", tr("Оставить текущий", "Keep current token"), True),
-        ], save, parent=dialog)
+        ], save, parent=dialog, relay_index=0, token_index=1)
 
     def profile_token(self, p):
+        if is_public_relay(p["relay"]) or (not p["relay"] and json.loads(cli("config", "show", "--json")).get("relay_public")):
+            self.message(tr("Для публичного relay токен не нужен.", "Public relays need no token."))
+            return
         def save(token):
             args = ["config", "set-token"]
             if p["relay"]:

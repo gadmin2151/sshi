@@ -71,7 +71,7 @@ def check(binary, root):
         combo, = [widget for widget in children(dialog) if isinstance(widget, Gtk.ComboBoxText)]
         assert combo.get_active_id() == "ru"
         link, = [widget for widget in children(dialog) if isinstance(widget, Gtk.LinkButton)]
-        assert link.get_uri() == module.RELEASE_URL and link.get_label() == "Что нового в 0.5.2"
+        assert link.get_uri() == module.RELEASE_URL and link.get_label() == "Что нового в 0.5.3"
         combo.set_active_id("en")
         return Gtk.ResponseType.OK
 
@@ -88,10 +88,21 @@ def check(binary, root):
 
         def relay_settings(nested):
             assert nested.get_transient_for() == dialog and nested.get_title() == "Relay settings"
-            assert any(isinstance(w, Gtk.Entry) and not w.get_visibility() for w in children(nested))
+            token, = [w for w in children(nested) if isinstance(w, Gtk.Entry) and not w.get_visibility()]
+            address, = [w for w in children(nested) if isinstance(w, Gtk.Entry) and w.get_visibility()]
+            menu, = [w for w in children(nested) if isinstance(w, Gtk.MenuButton)]
+            address.set_text("https://private.example.org/")
+            token.set_text("fixture")
+            menu.get_popup().get_children()[-1].activate()
+            assert address.get_text() == module.public_relays()["public-ap"]
+            assert not token.get_sensitive() and not token.get_text()
+            address.set_text("https://private.example.org/")
+            assert token.get_sensitive() and not token.get_text()
             return Gtk.ResponseType.CANCEL
 
+        before = module.cli("config", "show", "--json")
         with_dialog(relay.clicked, relay_settings)
+        assert module.cli("config", "show", "--json") == before
         combo.set_active_id("ru")
         return Gtk.ResponseType.CANCEL
 

@@ -206,9 +206,10 @@ pub async fn serve(
     state: State,
     clients: Vec<EndpointId>,
     target: Option<SocketAddr>,
+    override_relay: Option<&RelayUrl>,
 ) -> Result<()> {
     let config = Config::load()?;
-    let (relay, token) = config.relay()?;
+    let (relay, token) = config.relay_for(override_relay)?;
     let target = match target {
         Some(target) => target,
         None => config.ssh_target()?,

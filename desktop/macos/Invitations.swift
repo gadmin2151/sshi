@@ -17,6 +17,7 @@ final class InvitationEntry: ObservableObject {
     @Published var relay: String {
         didSet { if relay != oldValue { token = "" } }
     }
+    @Published var defaultRelay = ""
     @Published var token = ""
     @Published private(set) var input = ""
     @Published private(set) var details: InvitationDetails?
@@ -47,6 +48,10 @@ final class InvitationEntry: ObservableObject {
     var includedRelay: String? {
         guard let value = details?.relay, !value.isEmpty else { return nil }
         return value
+    }
+    var tokenRelay: String {
+        let address = PublicRelay.address(includedRelay ?? relay)
+        return address.isEmpty ? defaultRelay : address
     }
 
     func changeInput(_ value: String) {
@@ -109,7 +114,7 @@ final class InvitationEntry: ObservableObject {
             throw ClientError(message: language("Вставьте Endpoint ID принимающего компьютера (64 шестнадцатеричных символа).",
                                                 "Paste the receiving computer’s Endpoint ID (64 hexadecimal characters)."))
         }
-        let url = ((invited ? includedRelay : nil) ?? relay).trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = PublicRelay.address((invited ? includedRelay : nil) ?? relay)
         if !url.isEmpty {
             guard let parts = URLComponents(string: url), ["https", "http"].contains(parts.scheme?.lowercased() ?? ""),
                   let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
@@ -132,12 +137,14 @@ final class InvitationEntry: ObservableObject {
                                                 "Another connection uses this name. Enter a different name."))
         }
         if invited && !granted {
+            let destination = tokenRelay
+            if PublicRelay.isPublic(destination) { token = "" }
             if !token.isEmpty {
                 if token.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) != nil {
                     throw ClientError(message: language("Токен relay должен быть одной строкой без пробелов.",
                                                         "The relay token must be one value without spaces or line breaks."))
                 }
-                let args = ["config", "set-token"] + (profile.relay.isEmpty ? [] : ["--relay", profile.relay])
+                let args = ["config", "set-token"] + (destination.isEmpty ? [] : ["--relay", destination])
                 _ = try await run(args, token + "\n")
                 token = ""
             }
@@ -151,7 +158,8 @@ final class InvitationEntry: ObservableObject {
                     throw ClientError(message: language("Получатель отклонил приглашение. Проверьте срок действия и попросите выдать код для Endpoint ID этого Mac.",
                                                         "The receiver declined the invitation. Check its expiry and ask for a code issued to this Mac’s Endpoint ID."))
                 }
-                if message.contains("relay") && (message.contains("authentication") || message.contains("token")) {
+                if !PublicRelay.isPublic(destination) && message.contains("relay") &&
+                    (message.contains("authentication") || message.contains("token")) {
                     throw ClientError(message: language("Relay отклонил авторизацию. Проверьте токен в настройках relay ниже.",
                                                         "The relay rejected authentication. Check the token under Relay settings below."))
                 }
@@ -370,7 +378,8 @@ struct InvitationSheet: View {
         connectionNameAndUser
         if manual {
             label("Relay")
-            TextField(language("По умолчанию из настроек SSHI", "Default from SSHI settings"), text: $entry.relay)
+            RelayAddressField(title: language("По умолчанию из настроек SSHI", "Default from SSHI settings"),
+                              relay: $entry.relay, language: language)
         } else {
             if entry.details != nil {
                 HStack {
@@ -382,11 +391,11 @@ struct InvitationSheet: View {
             DisclosureGroup(language("Настройки relay", "Relay settings"), isExpanded: $relayOptions) {
                 VStack(alignment: .leading, spacing: 6) {
                     if entry.includedRelay == nil {
-                        TextField(language("Адрес relay (по умолчанию из настроек)", "Relay URL (default from settings)"),
-                                  text: $entry.relay)
+                        RelayAddressField(title: language("Адрес relay (по умолчанию из настроек)", "Relay URL (default from settings)"),
+                                          relay: $entry.relay, language: language)
                     }
-                    SecureField(language("Токен этого relay (при необходимости)", "Token for this relay (if required)"),
-                                text: $entry.token)
+                    RelayTokenField(title: language("Токен этого relay (при необходимости)", "Token for this relay (if required)"),
+                                    relay: entry.tokenRelay, token: $entry.token, language: language)
                 }.padding(.top, 5)
             }.disabled(entry.granted)
             Divider()
@@ -463,5 +472,12 @@ struct InvitationSheet: View {
         .padding(24).frame(width: 590).textFieldStyle(.roundedBorder)
         .interactiveDismissDisabled(working)
         .environment(\.locale, Locale(identifier: language.rawValue))
+        .task {
+            if !startsOnHost {
+                entry.defaultRelay = await Task.detached(priority: .userInitiated) {
+                    (try? RelaySettings.current()) ?? ""
+                }.value
+            }
+        }
     }
 }

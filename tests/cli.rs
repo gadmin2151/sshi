@@ -9,7 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use iroh::SecretKey;
+use iroh::{SecretKey, defaults::prod};
+use iroh_ssh::invite::SharedInvitation;
 use serde_json::Value;
 
 struct Fixture(tempfile::TempDir);
@@ -53,6 +54,278 @@ impl Fixture {
     fn json(&self, args: &[&str]) -> Result<Value> {
         Ok(serde_json::from_str(&self.run(args)?)?)
     }
+}
+
+#[test]
+fn public_relay_catalog_needs_no_configuration_or_identity() -> Result<()> {
+    let f = Fixture::new()?;
+    let out = f
+        .command()
+        .env("SSHI_CONFIG", f.dir().join("missing.toml"))
+        .args(["config", "relays", "--json"])
+        .output()?;
+    assert!(out.status.success() && out.stderr.is_empty());
+    let data: Value = serde_json::from_slice(&out.stdout)?;
+    let regions = data.as_array().context("public relay list")?;
+    let expected = [
+        ("public-eu", prod::default_eu_relay()),
+        ("public-us-east", prod::default_na_east_relay()),
+        ("public-us-west", prod::default_na_west_relay()),
+        ("public-ap", prod::default_ap_relay()),
+    ];
+    assert_eq!(regions.len(), expected.len());
+    for (id, relay) in expected {
+        let region = regions.iter().find(|item| item["id"] == id).context(id)?;
+        assert_eq!(region["url"], relay.url.as_str());
+    }
+    assert_eq!(fs::read_dir(f.dir())?.count(), 1);
+    assert!(f.dir().join("config.toml").is_file());
+    Ok(())
+}
+
+fn assert_public_route(settings: &Value, url: &str, source: &str) {
+    assert_eq!(settings["relay_url"], url);
+    assert_eq!(settings["relay_source"], source);
+    assert_eq!(settings["relay_public"], true);
+    assert_eq!(settings["relay_token_source"], "unset");
+    assert_eq!(settings.get("relay_token_file"), Some(&Value::Null));
+}
+
+#[test]
+fn relay_selection_rejects_invalid_routes_without_touching_preferences() -> Result<()> {
+    let f = Fixture::new()?;
+    f.run(&["config", "set-relay", "https://private.example/"])?;
+    let before = f.json(&["config", "show", "--json"])?;
+    for invalid in [
+        "public-unknown",
+        "https://example.org/?token=fixture",
+        "https://guest:fixture@example.org/",
+        "ftp://example.org/",
+    ] {
+        let output = f.command().args(["relay", invalid]).output()?;
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture"));
+    }
+    for (key, value) in [
+        ("IROH_RELAY_URL", "https://configured.example/"),
+        ("IROH_RELAY_ACCESS_TOKEN", "private-fixture"),
+    ] {
+        let output = f
+            .command()
+            .env(key, value)
+            .args(["relay", "https://other.example/"])
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(key));
+    }
+    assert_eq!(f.json(&["config", "show", "--json"])?, before);
+    assert!(!f.dir().join("state/sshi/endpoint.key").exists());
+    Ok(())
+}
+
+fn assert_public_token_rejected(f: &Fixture, args: &[&str]) -> Result<()> {
+    let out = f.command().args(args).output()?;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr)?.contains("public Iroh relays do not use a token"));
+    Ok(())
+}
+
+fn public_ssh(f: &Fixture) -> Result<Command> {
+    let stub = f.dir().join("ssh");
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+: > "$HOME/ssh-started"
+if [ "${IROH_RELAY_ACCESS_TOKEN+x}" = x ]; then exit 42; fi
+printf '%s\n' "$SSHI_PROFILE_RELAY_URL" "$@"
+"#,
+    )?;
+    fs::set_permissions(stub, fs::Permissions::from_mode(0o700))?;
+    let mut cmd = f.command();
+    cmd.env("PATH", f.dir())
+        .env("IROH_RELAY_URL", "https://private.example/")
+        .env("IROH_RELAY_ACCESS_TOKEN", "private-fixture")
+        .env("SSHI_PROFILE_RELAY_URL", "https://inherited.example/")
+        .arg("public");
+    Ok(cmd)
+}
+
+#[test]
+fn public_login_defaults_to_europe_and_forwards_remote_arguments() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = SecretKey::generate().public().to_string();
+    let output = public_ssh(&f)?
+        .args(["-i", "fixture path"])
+        .arg(format!("operator@{id}"))
+        .args(["printf", "--", "two words", "--region", "ap"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let args: Vec<_> = stdout.lines().collect();
+    assert_eq!(args[0], prod::default_eu_relay().url.as_str());
+    assert!(args.windows(2).any(|pair| pair == ["-i", "fixture path"]));
+    assert!(
+        args.iter()
+            .any(|s| s.starts_with("ProxyCommand=") && s.ends_with(&format!("__proxy {id}")))
+    );
+    assert!(args.ends_with(&[
+        "-l",
+        "operator",
+        "--",
+        &id,
+        "printf",
+        "--",
+        "two words",
+        "--region",
+        "ap"
+    ]));
+    assert!(!f.dir().join("config/sshi/relay.url").exists());
+    Ok(())
+}
+
+#[test]
+fn public_login_overrides_a_private_profile_for_one_session_only() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = SecretKey::generate().public().to_string();
+    f.run(&[
+        "profile",
+        "save",
+        "--name",
+        "Lab Mac",
+        "--user",
+        "worker",
+        "--endpoint",
+        &id,
+        "--relay",
+        "https://office.example/",
+    ])?;
+    let before = f.json(&["profile", "list", "--json"])?;
+    for (region, expected) in [
+        ("eu", prod::default_eu_relay()),
+        ("us-east", prod::default_na_east_relay()),
+        ("us-west", prod::default_na_west_relay()),
+        ("ap", prod::default_ap_relay()),
+    ] {
+        let output = public_ssh(&f)?
+            .args(["--region", region, "Lab Mac"])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        let args: Vec<_> = stdout.lines().collect();
+        assert_eq!(args[0], expected.url.as_str());
+        assert!(args.ends_with(&["-l", "worker", "--", &id]));
+    }
+    assert_eq!(f.json(&["profile", "list", "--json"])?, before);
+    assert_eq!(
+        f.json(&["config", "show", "--json"])?["relay_url"],
+        "https://base.example/"
+    );
+    Ok(())
+}
+
+#[test]
+fn public_login_rejects_unknown_regions_before_starting_ssh() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = SecretKey::generate().public();
+    let output = public_ssh(&f)?
+        .args(["--region", "nowhere", &format!("operator@{id}")])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("nowhere"));
+    assert!(!f.dir().join("ssh-started").exists());
+    assert!(!f.dir().join("state/sshi/endpoint.key").exists());
+    Ok(())
+}
+
+#[test]
+fn public_relay_ignores_stale_credentials_and_reset_restores_private_route() -> Result<()> {
+    let f = Fixture::new()?;
+    let dir = f.dir().join("config/sshi");
+    fs::create_dir_all(&dir)?;
+    let private = dir.join("relay.token");
+    fs::write(&private, "private-fixture\n")?;
+    let show = ["config", "show", "--json"];
+    let base = f.json(&show)?;
+    assert_eq!(base["relay_url"], "https://base.example/");
+    assert_eq!(base["relay_public"], false);
+    assert_eq!(base["relay_token_source"], "file");
+    assert_eq!(base["relay_token_file"], private.to_str().unwrap());
+
+    let eu = prod::default_eu_relay();
+    let url = eu.url.as_str();
+    // Simulate a route-specific token left by a version without public presets.
+    let hash = blake3::hash(url.as_bytes()).to_hex();
+    let stale = dir.join(format!("relay-{}.token", &hash[..32]));
+    fs::write(&stale, "invalid fixture with spaces")?;
+    for name in ["public", "public-eu"] {
+        f.run(&["config", "set-relay", name])?;
+        assert_eq!(fs::read_to_string(dir.join("relay.url"))?.trim(), url);
+        assert_public_route(&f.json(&show)?, url, "user");
+        assert_public_token_rejected(&f, &["config", "set-token"])?;
+    }
+    let from_env = |args: &[&str]| -> Result<Value> {
+        let out = f
+            .command()
+            .env("IROH_RELAY_URL", "public")
+            .env("IROH_RELAY_ACCESS_TOKEN", "invalid environment fixture")
+            .args(args)
+            .output()?;
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("invalid environment fixture"));
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    assert_public_route(&from_env(&show)?, url, "environment");
+
+    f.run(&["config", "reset-relay"])?;
+    assert_public_token_rejected(&f, &["config", "set-token", "--relay", url])?;
+    assert!(!dir.join("relay.url").exists());
+    assert_eq!(f.json(&show)?, base);
+    assert_eq!(fs::read_to_string(private)?, "private-fixture\n");
+    assert_eq!(fs::read_to_string(stale)?, "invalid fixture with spaces");
+    Ok(())
+}
+
+#[test]
+fn public_profile_and_shared_invitation_use_the_canonical_region() -> Result<()> {
+    let f = Fixture::new()?;
+    let guest = SecretKey::generate().public().to_string();
+    let region = prod::default_na_east_relay();
+    let url = region.url.as_str();
+    f.run(&[
+        "profile",
+        "save",
+        "--name",
+        "East",
+        "--user",
+        "operator",
+        "--endpoint",
+        &guest,
+        "--relay",
+        "public-us-east",
+    ])?;
+    assert_eq!(f.json(&["profile", "list", "--json"])?[0]["relay"], url);
+    let run = ["profile", "run", "--name", "East", "--"];
+    let settings = f.json(&[&run[..], &["config", "show", "--json"]].concat())?;
+    assert_public_route(&settings, url, "profile");
+    assert_public_token_rejected(&f, &[&run[..], &["config", "set-token"]].concat())?;
+    let invite = ["invite", &guest, "--share", "--user", "operator"];
+    let link: SharedInvitation = f.run(&[&run[..], &invite].concat())?.parse()?;
+    assert_eq!(link.route.relay.as_ref(), Some(&region.url));
+    assert_eq!(link.route.user, "operator");
+    assert_eq!(link.route.endpoint.to_string(), f.run(&["id"])?);
+    assert_eq!(
+        f.json(&["config", "show", "--json"])?["relay_source"],
+        "system"
+    );
+    Ok(())
 }
 
 #[test]

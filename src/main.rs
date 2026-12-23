@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use iroh::{Endpoint, EndpointId, RelayUrl};
 use iroh_ssh::{
     DEFAULT_SSH_TARGET, RELAY_TOKEN_ENV, RELAY_URL_ENV, bind_endpoint, env_value, generate_key,
-    relay_url, run_async, ssh_target, tunnel,
+    relay_url, relays, run_async, ssh_target, tunnel,
 };
 
 #[derive(Parser)]
@@ -48,7 +48,7 @@ struct EndpointArgs {
     /// Private iroh key created by keygen.
     #[arg(long)]
     key: PathBuf,
-    /// Relay URL. Set IROH_RELAY_ACCESS_TOKEN for an authenticated relay.
+    /// Private URL or public-eu, public-us-east, public-us-west, public-ap.
     #[arg(long, env = RELAY_URL_ENV, value_parser = relay_url)]
     relay: RelayUrl,
 }
@@ -82,6 +82,11 @@ fn main() -> Result<()> {
 
 impl EndpointArgs {
     async fn bind(&self) -> Result<(Endpoint, File)> {
-        bind_endpoint(&self.key, &self.relay, env_value(RELAY_TOKEN_ENV)?).await
+        let token = if relays::is_public(&self.relay) {
+            None
+        } else {
+            env_value(RELAY_TOKEN_ENV)?
+        };
+        bind_endpoint(&self.key, &self.relay, token).await
     }
 }

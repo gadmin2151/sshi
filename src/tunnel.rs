@@ -145,6 +145,25 @@ impl SharedTunnel {
         }
     }
 
+    /// Snapshot the selected data path without dialing the peer, waiting on an
+    /// in-flight handshake, or treating a standby relay as the active route.
+    pub(crate) async fn transport(&self, peer: EndpointId) -> &'static str {
+        let Some(slot) = self.peers.lock().await.get(&peer).cloned() else {
+            return "inactive";
+        };
+        let Ok(cached) = slot.try_lock() else {
+            return "pending";
+        };
+        let Some(conn) = cached.upgrade().filter(|c| c.close_reason().is_none()) else {
+            return "inactive";
+        };
+        match conn.paths().iter().find(|path| path.is_selected()) {
+            Some(path) if path.is_ip() => "direct",
+            Some(path) if path.is_relay() => "relay",
+            _ => "pending",
+        }
+    }
+
     async fn connection(&self, peer: EndpointId) -> Result<Arc<Connection>> {
         let slot = {
             let mut peers = self.peers.lock().await;

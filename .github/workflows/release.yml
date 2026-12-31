@@ -82,6 +82,7 @@ jobs:
           cargo install --locked --version 1.5.0 --debug --features server iroh-relay
           sudo apt-get install -y xvfb gir1.2-gtk-3.0 python3-gi ./dist/*_amd64.deb
           sshi --version
+          python3 tests/p2p_smoke.py /usr/bin/sshi
           systemd-analyze verify /usr/lib/systemd/system/sshid.service
           xvfb-run -a sshi-desktop --smoke-test
           for test in profile_clicks gtk_forward gtk_invitation gtk_files gtk_profiles; do

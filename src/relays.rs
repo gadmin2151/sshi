@@ -1,7 +1,7 @@
 //! Explicit, single-region public routes. The peer must use the same relay.
 use std::sync::LazyLock;
 
-use iroh::{RelayUrl, defaults::prod};
+use iroh::{Endpoint, RelayConfig, RelayUrl, defaults::prod, endpoint::presets};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -54,7 +54,15 @@ pub fn is_public(url: &RelayUrl) -> bool {
 /// Test registration using a temporary ID without locking the user's active
 /// identity or opening an SSH listener. Close the endpoint even on failure.
 pub async fn check(url: &RelayUrl, token: Option<String>) -> anyhow::Result<()> {
-    let endpoint = crate::bind_relay(iroh::SecretKey::generate(), url, token).await?;
+    // A connectivity check has no peer and must test the relay itself.
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .relay_mode(crate::relay_mode(
+            RelayConfig::new(url.clone(), None),
+            token,
+        )?)
+        .bind()
+        .await?;
     let result = crate::tunnel::wait_for_relay(&endpoint, url).await;
     endpoint.close().await;
     result

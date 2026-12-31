@@ -34,11 +34,14 @@ use crate::{config::Config, state::State};
 #[command(
     name = "sshi",
     version,
-    about = "OpenSSH over an iroh relay",
+    about = "OpenSSH over Iroh with direct P2P and relay fallback",
     args_conflicts_with_subcommands = true,
     arg_required_else_help = true
 )]
 struct Cli {
+    /// Show the selected path of an existing outgoing tunnel without opening a connection.
+    #[arg(long, exclusive = true, value_name = "PROFILE_OR_ENDPOINT_ID")]
+    transport: Option<String>,
     /// Local port or Unix socket forwarding, in OpenSSH syntax.
     #[arg(short = 'L', value_name = "FORWARD")]
     local: Vec<OsString>,
@@ -302,6 +305,14 @@ fn main() -> Result<()> {
         _ => {}
     }
     let cli = Cli::parse();
+    if let Some(target) = &cli.transport {
+        let peer = match target.parse::<EndpointId>() {
+            Ok(id) => id,
+            Err(_) => profiles::lookup(target)?.endpoint,
+        };
+        println!("{}", run_async(proxy::transport(State::load()?, peer))?);
+        return Ok(());
+    }
     match cli.action {
         Some(Action::Relay { route, check }) => config::select_relay(&route, check),
         Some(Action::Public {

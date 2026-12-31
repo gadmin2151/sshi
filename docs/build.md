@@ -1,6 +1,6 @@
 # Сборка SSHI
 
-Версия пакетов берётся из `Cargo.toml`. Для выпуска 0.5.3 используется Rust 1.96 и зафиксированный `Cargo.lock`.
+Версия пакетов берётся из `Cargo.toml`. Для выпуска 0.5.4 используется Rust 1.96 и зафиксированный `Cargo.lock`.
 
 ## Linux
 
@@ -18,19 +18,19 @@ Docker Buildx собирает три DEB с glibc из Debian 11. Для RPM и
 
 ```sh
 docker buildx build --platform linux/amd64 -f packaging/Dockerfile --output type=local,dest=dist .
-sh packaging/build-rpm.sh dist/sshi_0.5.3_amd64.deb
-sh packaging/build-rpm.sh dist/sshi_0.5.3_arm64.deb
+sh packaging/build-rpm.sh dist/sshi_0.5.4_amd64.deb
+sh packaging/build-rpm.sh dist/sshi_0.5.4_arm64.deb
 ```
 
 На Arch Linux или CachyOS установите `base-devel` и соберите пакет для pacman из готового amd64 DEB под обычным пользователем.
 
 ```sh
-bash packaging/build-arch.sh dist/sshi_0.5.3_amd64.deb dist
+bash packaging/build-arch.sh dist/sshi_0.5.4_amd64.deb dist
 ```
 
 ## Windows x64
 
-Используйте Rust MSVC, Visual Studio Build Tools и Windows SDK. Выполните в PowerShell:
+Используйте Rust MSVC, Visual Studio Build Tools и Windows SDK. Выполните команды в PowerShell.
 
 ```powershell
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
@@ -42,7 +42,7 @@ cargo build --locked --release --features windows-client --bin sshi-windows
 
 ## macOS Apple Silicon
 
-На Mac с Xcode Command Line Tools и Rust выполните:
+На Mac с Xcode Command Line Tools и Rust выполните обе команды.
 
 ```sh
 cargo test --locked
@@ -55,14 +55,24 @@ bash packaging/build-mac.sh
 
 Workflow в `.github/workflows/release.yml` собирает и проверяет пакеты на Linux, Windows и macOS. Публикация запускается для тега версии или коммита в `main`, заголовок которого начинается с `Release SSHI `. По завершении всех платформ GitHub Releases получает пакеты и `SHA256SUMS`. Проверка источников и пакетов выполняется командой `python3 packaging/check-release.py`. В `--dist` передайте каталог только с артефактами этого выпуска.
 
-Для сквозного теста установите локальный relay и укажите готовый amd64 DEB:
+## Сквозные проверки
+
+Установите локальный relay и укажите готовый amd64 DEB.
 
 ```sh
 cargo install --locked --version 1.5.0 --debug --features server iroh-relay
-tests/run-relay-smoke.sh dist/sshi_0.5.3_amd64.deb
+tests/run-relay-smoke.sh dist/sshi_0.5.4_amd64.deb
 ```
 
 Тест запускает отдельные SSH-сервер и relay, создаёт временные идентичности, активирует и отзывает приглашение, проверяет интерактивный вход, код возврата удалённой команды, параллельные сеансы и передачу данных через `-L`, `-R` и `-D`. Все три режима также проверяются через команду `sshi forward`, которую запускает графический клиент.
+
+Для проверки P2P и совместимости укажите пути к исполняемым файлам SSHI 0.5.3 и `iroh-relay`. Подготовьте новый `target/release/sshi` командой сборки из раздела Linux.
+
+```sh
+python3 tests/p2p_smoke.py target/release/sshi --legacy /path/to/sshi-0.5.3 --relay-bin /path/to/iroh-relay
+```
+
+Тест запускает два узла на одном компьютере. Для пары 0.5.4 он дожидается ответа `direct`, останавливает тестовый relay и проверяет передачу 1 МиБ в каждом направлении через уже открытое соединение. С параметром `--legacy` он также проверяет оба сочетания версий клиента и получателя через relay. Отдельно проверьте связь между устройствами в тех сетях, где будет работать SSHI. Для ручной проверки на клиенте с открытым сеансом используйте [`sshi --transport`](../README.md#проверка-p2p).
 
 Для проверки повторного подключения в `tests/mac_relay_smoke.py` две последовательные команды OpenSSH должны создать один общий туннель. После отзыва доступа следующая команда должна получить отказ. Скрипту нужны `sshi` и `iroh-relay` в `PATH`, локальный OpenSSH и возможность слушать порты на loopback.
 
@@ -74,7 +84,7 @@ target/release/sshi config relays
 python3 tests/public_relay.py target/release/sshi --public public-eu
 ```
 
-Тест проверяет отказ до выдачи доступа, повторное принятие одной ссылки, два обмена через один транспорт и отказ после отзыва. Для других регионов подставьте имя из `config relays`. В стандартном CI обращения к публичным relay нет.
+Тест проверяет отказ до выдачи доступа, повторное принятие одной ссылки, два обмена через один транспорт и отказ после отзыва. Для других регионов подставьте имя из `config relays`. При доступном UDP данные могут пройти напрямую. В стандартном CI обращения к публичным relay нет.
 
 Команда `cargo test --locked download_inspects_each_source_once` проверяет количество запросов `LSTAT` к тестовому серверу SFTP в памяти. Для одного файла и каталога с 16 файлами достаточно 18 запросов. Тест `download_rejects_links_short_reads_and_existing_targets` проверяет отказ при ссылках, укороченном ответе и занятом имени назначения.
 

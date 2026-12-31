@@ -57,6 +57,30 @@ impl Fixture {
 }
 
 #[test]
+fn transport_inspection_is_local_and_never_starts_a_broker() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = SecretKey::generate().public().to_string();
+    assert_eq!(f.run(&["--transport", &id])?, "inactive");
+    assert!(!f.dir().join("state").exists());
+    f.run(&[
+        "profile",
+        "save",
+        "--name",
+        "transport",
+        "--user",
+        "user",
+        "--endpoint",
+        &id,
+    ])?;
+    assert_eq!(f.run(&["--transport", "transport"])?, "inactive");
+    assert!(f.run(&["--transport", "missing"]).is_err());
+    assert!(f.run(&["--transport", &id, "id"]).is_err());
+    assert!(!f.dir().join("state/sshi/endpoint.key").exists());
+    assert!(!f.dir().join("state/sshi/proxy.sock").exists());
+    Ok(())
+}
+
+#[test]
 fn public_relay_catalog_needs_no_configuration_or_identity() -> Result<()> {
     let f = Fixture::new()?;
     let out = f

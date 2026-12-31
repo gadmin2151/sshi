@@ -1,8 +1,9 @@
-"""Opt-in relay-only smoke test with temporary IDs and a loopback test responder.
+"""Opt-in public relay smoke test with temporary IDs and a loopback responder.
 
 No SSH access, production state, or user configuration is required. The selected
 public relay sees the network address and temporary IDs for the route check,
-the receiver and the client.
+the receiver and the client. The data path can switch to direct UDP after
+setup. This test checks connectivity and permissions regardless of the path.
 """
 import argparse
 import json

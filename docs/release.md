@@ -1,17 +1,17 @@
-# SSHI 0.5.3
+# SSHI 0.5.4
 
-## Выбор relay и повторные подключения
+## Прямое соединение P2P
 
-- На Linux и macOS команда `sshi relay public` выбирает европейский relay Iroh. Команда `sshi relay https://relay.example.org/` выбирает ваш сервер. Замените адрес своим. SSHI сохраняет выбор после успешной проверки. Параметр `--check` позволяет проверить доступность без записи.
-- Для разового входа используйте `sshi public user@ID` или `sshi public "Мастерская"`. На получателе запустите `sshi public serve`. Обе стороны должны использовать один регион.
-- В Linux, Windows и macOS добавлен выбор четырёх публичных регионов. Токены частного relay на эти узлы не передаются.
-- Быстрые последовательные подключения могут использовать общий туннель в течение секунды простоя. Получатель проверяет доступ для каждого нового потока. Уменьшено число запросов SFTP и ускорена работа со списком профилей в GTK.
+- SSHI устанавливает связь через выбранный публичный или частный relay. Если сеть позволяет, терминал, передача файлов и проброс портов автоматически переходят на прямой путь по UDP. При недоступности прямого пути данные идут через тот же relay.
+- Для прямого соединения обновите клиент и получатель до 0.5.4. С узлом 0.5.3 соединение остаётся на relay. При поиске прямого пути участники могут узнать IP-адреса друг друга.
+- В Linux и macOS оставьте сеанс открытым и выполните `sshi --transport "Мастерская"` во втором терминале того же пользователя. Подставьте имя своего профиля или Endpoint ID получателя. Команда показывает текущий путь (`direct` или `relay`), ожидание данных о пути (`pending`) либо отсутствие активного исходящего туннеля (`inactive`). Она не открывает новое соединение с получателем.
+- После обновления работающий брокер или SSH-мастер может сохранить прежний маршрут. Обеспечьте запасной доступ к получателю, завершите передачи и старые сеансы, закройте SSH-сокеты и перезапустите службу или процесс `sshi serve`. Затем откройте новый сеанс.
 
-## Relay selection and faster reconnects
+## Direct peer-to-peer connections
 
-- On Linux and macOS, use `sshi relay public` for Europe or `sshi relay https://relay.example.org/` for your own server. Replace the example URL. SSHI saves a route only after a successful check. Add `--check` to test without saving.
-- Use `sshi public user@ID` or `sshi public "Workshop"` for a single session and `sshi public serve` on the receiver. Select the same region on both computers.
-- Linux, Windows and macOS offer four public regions. SSHI keeps private relay tokens off these hosts.
-- Sequential connections can reuse the shared tunnel for one idle second. The receiver checks every new stream. SFTP needs fewer metadata requests, and GTK reuses unchanged profile cards.
+- SSHI connects through the selected public or private relay. Terminals, file transfers and port forwarding automatically switch to direct UDP when the network permits it. The same relay carries traffic when a direct path is unavailable.
+- Upgrade both the client and receiver to 0.5.4 for direct connections. A peer running 0.5.3 continues to use the relay. During direct path discovery, peers can learn each other’s IP addresses.
+- On Linux and macOS, keep the session open and run `sshi --transport "Workshop"` in another terminal as the same user. Supply your profile name or the receiver’s Endpoint ID. The result shows the current path (`direct` or `relay`), a path that has yet to be reported (`pending`), or the absence of an active outgoing tunnel (`inactive`). The check does not connect to the receiver.
+- A running broker or SSH control master can keep the previous route after an upgrade. Arrange backup access to the receiver before closing transfers, sessions and control sockets. Restart the receiving service or `sshi serve`, then open a new session.
 
-[Руководство / Setup guide](https://github.com/gadmin2151/sshi/blob/v0.5.3/README.md)
+[Руководство / Setup guide](https://github.com/gadmin2151/sshi/blob/v0.5.4/README.md)

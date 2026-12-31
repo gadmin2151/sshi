@@ -12,7 +12,10 @@ pub mod update;
 use std::{env, fs::File, future::Future, net::SocketAddr, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use iroh::{Endpoint, EndpointId, RelayConfig, RelayMode, RelayUrl, SecretKey, endpoint::presets};
+use iroh::{
+    Endpoint, EndpointId, RelayConfig, RelayMode, RelayUrl, SecretKey,
+    endpoint::{BindOpts, presets},
+};
 
 pub use identity::{KeyInUse, generate_key, key_id};
 pub use ssh_keys::install_ssh_key_command;
@@ -57,8 +60,23 @@ pub async fn bind_relay(
     relay: &RelayUrl,
     token: Option<String>,
 ) -> Result<Endpoint> {
-    // Peer addresses are supplied explicitly, so QUIC address discovery is unnecessary.
-    let mut relay_config = RelayConfig::new(relay.clone(), None);
+    // Keep Iroh's IPv4/IPv6 transports and QUIC address discovery. A single
+    // configured relay bootstraps the connection and remains a fallback.
+    // IPv6 is optional by default. Make IPv4 optional too for restricted hosts.
+    Endpoint::builder(presets::Minimal)
+        .secret_key(key)
+        .bind_addr_with_opts(
+            (std::net::Ipv4Addr::UNSPECIFIED, 0),
+            BindOpts::default().set_is_required(false),
+        )?
+        .relay_mode(relay_mode(RelayConfig::from(relay.clone()), token)?)
+        .bind()
+        .await
+        .context("bind iroh endpoint")
+}
+
+fn relay_mode(mut relay_config: RelayConfig, token: Option<String>) -> Result<RelayMode> {
+    let relay = &relay_config.url;
     if let Some(token) = token.filter(|_| !relays::is_public(relay)) {
         ensure!(!token.trim().is_empty(), "the relay token is empty");
         ensure!(
@@ -68,13 +86,7 @@ pub async fn bind_relay(
         relay_config = relay_config.with_auth_token(token);
     }
 
-    Endpoint::builder(presets::Minimal)
-        .secret_key(key)
-        .clear_ip_transports()
-        .relay_mode(RelayMode::Custom(relay_config.into()))
-        .bind()
-        .await
-        .context("bind iroh endpoint")
+    Ok(RelayMode::Custom(relay_config.into()))
 }
 
 pub fn env_value(name: &str) -> Result<Option<String>> {

@@ -1,6 +1,6 @@
-.TH SSHI 1 "2026-12-23" "SSHI 0.5.3" "User Commands"
+.TH SSHI 1 "2026-12-31" "SSHI 0.5.4" "User Commands"
 .SH NAME
-sshi, sshi-copy-id, sshi-copy-iid \- use OpenSSH over an iroh relay
+sshi, sshi-copy-id, sshi-copy-iid \- use OpenSSH over iroh with direct UDP and relay fallback
 .SH SYNOPSIS
 .B sshi
 .RB [ \-i " file" ]
@@ -21,6 +21,9 @@ sshi, sshi-copy-id, sshi-copy-iid \- use OpenSSH over an iroh relay
 .B sshi id
 .br
 .B sshi list
+.br
+.B sshi \-\-transport
+.I profile_or_endpoint_id
 .br
 .B sshi-copy-iid
 .RB [ \-p " port" ]
@@ -52,8 +55,15 @@ sshi, sshi-copy-id, sshi-copy-iid \- use OpenSSH over an iroh relay
 .SH DESCRIPTION
 .B sshi
 connects the local OpenSSH client to a receiving computer identified by its
-iroh Endpoint ID. The tunnel uses the configured iroh relay for all traffic
-between the two computers. OpenSSH performs login authentication and host key
+iroh Endpoint ID. Both computers use the same public or private relay to
+establish contact. Starting with SSHI 0.5.4, the tunnel automatically switches
+to direct UDP when available. Shell sessions, SFTP and port forwarding use the
+selected path. If direct UDP is unavailable, the same relay carries traffic.
+Both peers need SSHI 0.5.4 or later for a direct path. Connections with an
+older peer stay on the relay. During direct path discovery, peers may learn
+each other's IP addresses.
+.PP
+OpenSSH performs login authentication and host key
 verification. The receiving computer runs an OpenSSH server on its loopback
 interface. The SSH account is the part of the destination before the at sign.
 If the receiver declines the initiating Endpoint ID during an interactive login,
@@ -77,8 +87,9 @@ run config set-token \-\-relay URL first if authentication is required.
 .TP
 .B public [\-\-region eu|us\-east|us\-west|ap] [\-i FILE] [USER@ID|PROFILE [COMMAND ...]]
 With no destination, test the public relay and disconnect. With a destination,
-open one SSH session through this region even if the profile has a different
-relay. Europe is the default. The saved profile and relay preferences stay unchanged.
+use this region for setup and fallback during one SSH session, even if the
+profile has a different relay. Europe is the default. The saved profile and
+relay preferences stay unchanged.
 .TP
 .B public [\-\-region eu|us\-east|us\-west|ap] serve [\-\-allow\-client ID] [\-\-target ADDRESS:PORT]
 Run a foreground receiver on the public relay. To share its address, use
@@ -133,7 +144,7 @@ Ports range from 1 through 65535. IPv6 addresses may be entered with or without 
 Press Ctrl+C in the forwarding terminal to stop.
 .TP
 .B sshi --cp [-r] [-i IDENTITY] SOURCE DESTINATION
-Copy a file over SFTP through the configured Iroh relay. One argument is a local
+Copy a file over SFTP through the iroh tunnel. One argument is a local
 path. The other is a saved connection name or USER@ENDPOINT_ID followed by a
 colon and a remote path. Quote arguments with spaces. An empty remote path
 means the SSH user's home directory. An existing destination directory receives
@@ -145,7 +156,7 @@ SFTP subsystem. The subcommand
 has the same syntax.
 .TP
 .B socket start [\-\-persist TIME] [\-\-batch] PROFILE
-Authenticate through the selected Iroh relay, then create a local OpenSSH control
+Authenticate through the iroh tunnel, then create a local OpenSSH control
 socket in a private directory under /tmp. Starting the same active master again
 returns its socket path. The default idle timeout is 700 minutes.
 Use
@@ -186,8 +197,9 @@ List built-in public Iroh relay names and HTTPS addresses offline.
 Save this user's preferred relay address. Choose the same region on both peers.
 The names public\-eu (also public), public\-us\-east, public\-us\-west and
 public\-ap also work with profile save \-\-relay and IROH_RELAY_URL.
-Profiles and new invitation links store the resolved URL. There is no automatic
-failover. A public relay operator can observe network addresses and endpoint IDs.
+Profiles and new invitation links store the resolved URL. Switching relay
+regions is manual. A public relay operator can observe network addresses and
+endpoint IDs.
 .TP
 .B config reset-relay
 Remove the user's relay override and return to inherited settings.
@@ -303,6 +315,23 @@ root's Endpoint ID and relay settings. Restart it with
 .BR "systemctl restart sshid" .
 .SH OPTIONS
 .TP
+.BI \-\-transport " profile_or_endpoint_id"
+On Linux and macOS, show the current path of an existing outgoing tunnel
+from this account. Run in another terminal on the client while the session
+is open. This local check does not open a new connection to the receiver
+or relay. The result is
+.B direct
+for direct UDP,
+.B relay
+for a relayed path,
+.B pending
+when the path has yet to be reported, or
+.B inactive
+when the local broker has no active shared outgoing tunnel to that receiver.
+The path may change after startup. Check again after a few seconds.
+The local broker or receiving service must also run SSHI 0.5.4 or later
+to answer this query.
+.TP
 .BI \-i " file"
 Use the specified SSH private key. May be repeated.
 .TP
@@ -363,11 +392,20 @@ and
 .B XDG_STATE_HOME
 override the defaults for per-user configuration and state respectively.
 .PP
-After updating the package or changing a receiving service's relay, token or
-SSH target, restart that service. Each incoming connection checks current
-allowlist and invitation permissions. Before using another relay or token for
-a shared client identity, close its existing sessions on the prior relay.
+A running broker or OpenSSH ControlMaster can keep an old path after an
+upgrade. Arrange backup access to the remote host before closing transfers,
+sessions and control sockets. Restart the receiving service after upgrading
+or changing its relay, token or SSH target. Then open a new session.
+Each incoming connection checks current allowlist and invitation permissions.
+Before using another relay or token for a shared client identity, close its
+existing sessions on the prior relay.
 .SH EXAMPLES
+Check the path to an open profile in another terminal on the client.
+.PP
+.nf
+sshi \-\-transport "Workshop"
+.fi
+.PP
 Set PEER to the receiving computer's output from
 .BR "sshi id" .
 .PP

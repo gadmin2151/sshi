@@ -100,6 +100,23 @@ async fn redeem_on(
     }
 }
 
+/// Ask the running broker only. Do not generate an identity or start a broker
+/// when checking an inactive profile, even if the saved relay has changed.
+pub async fn transport(state: State, peer: EndpointId) -> Result<String> {
+    match UnixStream::connect(state.socket()).await {
+        Ok(mut stream) => local::transport(&mut stream, peer).await,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok("inactive".into())
+        }
+        Err(error) => Err(error).context("contact local SSHI broker"),
+    }
+}
+
 async fn open_local(state: &State, relay: &RelayUrl, token: Option<&str>) -> Result<UnixStream> {
     let path = state.socket();
     let route = route_hash(relay, token);

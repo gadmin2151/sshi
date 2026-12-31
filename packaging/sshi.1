@@ -55,8 +55,11 @@ sshi, sshi-copy-id, sshi-copy-iid \- use OpenSSH over iroh with direct UDP and r
 .SH DESCRIPTION
 .B sshi
 connects the local OpenSSH client to a receiving computer identified by its
-iroh Endpoint ID. Both computers use the same public or private relay to
-establish contact. Starting with SSHI 0.5.4, the tunnel automatically switches
+iroh Endpoint ID.
+.PP
+The iroh\ relay helps the two computers connect and provides a fallback path.
+Choose the same public or private relay on both computers.
+Starting with SSHI 0.5.4, the tunnel automatically switches
 to direct UDP when available. Shell sessions, SFTP and port forwarding use the
 selected path. If direct UDP is unavailable, the same relay carries traffic.
 Both peers need SSHI 0.5.4 or later for a direct path. Connections with an
